@@ -1,0 +1,127 @@
+From 09641e14d39673ec3e03830b79b24473d13c7ab7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?J=C3=A9r=C3=B4me=20Duval?= <jerome.duval@gmail.com>
+Date: Sun, 28 Jun 2026 23:23:45 +0200
+Subject: more support for Haiku
+
+
+diff --git a/dist/nimble/vendor/chronos/chronos/transports/osnet.nim b/dist/nimble/vendor/chronos/chronos/transports/osnet.nim
+index 35f8c11..a2f8ab3 100644
+--- a/dist/nimble/vendor/chronos/chronos/transports/osnet.nim
++++ b/dist/nimble/vendor/chronos/chronos/transports/osnet.nim
+@@ -777,7 +777,7 @@ when defined(linux):
+       discard osdefs.close(sock)
+       res
+ 
+-elif defined(macosx) or defined(macos) or defined(bsd):
++elif defined(macosx) or defined(macos) or defined(bsd) or defined(haiku):
+ 
+   proc toInterfaceType(f: byte): InterfaceType =
+     var ft = int(f)
+-- 
+2.56.0
+
+
+From 903d65ff0c855a8e841e7a801f1069d8dd64ac3a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?J=C3=A9r=C3=B4me=20Duval?= <jerome.duval@gmail.com>
+Date: Tue, 30 Jun 2026 16:48:18 +0200
+Subject: osnet for haiku
+
+
+diff --git a/dist/nimble/vendor/chronos/chronos/transports/osnet.nim b/dist/nimble/vendor/chronos/chronos/transports/osnet.nim
+index a2f8ab3..3ed9dbc 100644
+--- a/dist/nimble/vendor/chronos/chronos/transports/osnet.nim
++++ b/dist/nimble/vendor/chronos/chronos/transports/osnet.nim
+@@ -777,7 +777,7 @@ when defined(linux):
+       discard osdefs.close(sock)
+       res
+ 
+-elif defined(macosx) or defined(macos) or defined(bsd) or defined(haiku):
++elif defined(macosx) or defined(macos) or defined(bsd):
+ 
+   proc toInterfaceType(f: byte): InterfaceType =
+     var ft = int(f)
+@@ -1009,6 +1009,81 @@ elif defined(haiku):
+     else:
+       0
+ 
++elif defined(haiku):
++
++  proc toInterfaceType(f: byte): InterfaceType =
++    var ft = int(f)
++    if (ft >= 1 and ft <= 196) or (ft == 237) or (ft == 243) or (ft == 244):
++      cast[InterfaceType](ft)
++    else:
++      IfOther
++
++  proc toInterfaceState(f: cuint): InterfaceState =
++    if (f and IFF_RUNNING) != 0 and (f and IFF_UP) != 0:
++      StatusUp
++    else:
++      StatusDown
++
++  proc getInterfaces*(): seq[NetworkInterface] {.raises: [].} =
++    ## Return list of available interfaces.
++    var res: seq[NetworkInterface]
++    var ifap: ptr IfAddrs
++    let gres = getIfAddrs(addr ifap)
++    if gres == 0:
++      while not isNil(ifap):
++        var iface: NetworkInterface
++        var ifaddress: InterfaceAddress
++
++        iface.name = $cast[cstring](ifap.ifa_name)
++        iface.flags = uint64(ifap.ifa_flags)
++        var i = 0
++        while i < len(res):
++          if res[i].name == iface.name:
++            break
++          inc(i)
++        if i == len(res):
++          res.add(iface)
++
++        if not isNil(ifap.ifa_addr):
++          let family = int(ifap.ifa_addr.sa_family)
++          if family == osdefs.AF_INET:
++            fromSAddr(cast[ptr Sockaddr_storage](ifap.ifa_addr),
++                      SockLen(sizeof(Sockaddr_in)), ifaddress.host)
++          elif family == osdefs.AF_INET6:
++            fromSAddr(cast[ptr Sockaddr_storage](ifap.ifa_addr),
++                      SockLen(sizeof(Sockaddr_in6)), ifaddress.host)
++        if not isNil(ifap.ifa_netmask):
++          var na: TransportAddress
++          let family = int(ifap.ifa_netmask.sa_family)
++          if family == osdefs.AF_INET:
++            fromSAddr(cast[ptr Sockaddr_storage](ifap.ifa_netmask),
++                      SockLen(sizeof(Sockaddr_in)), na)
++            if ifaddress.host.family == AddressFamily.IPv4:
++              ifaddress.net = IpNet.init(ifaddress.host, na)
++          elif family == osdefs.AF_INET6:
++            fromSAddr(cast[ptr Sockaddr_storage](ifap.ifa_netmask),
++                      SockLen(sizeof(Sockaddr_in6)), na)
++            if ifaddress.host.family == AddressFamily.IPv6:
++              ifaddress.net = IpNet.init(ifaddress.host, na)
++
++        if ifaddress.host.family != AddressFamily.None:
++          res[i].addresses.add(ifaddress)
++        ifap = ifap.ifa_next
++
++      sort(res, cmp)
++      freeIfAddrs(ifap)
++    res
++
++  proc sasize(data: openArray[byte]): int =
++    # SA_SIZE() template. Taken from FreeBSD net/route.h:1.63
++    if len(data) > 0:
++      if data[0] == 0x00'u8:
++        sizeof(uint32)
++      else:
++        1 + (int(data[0] - 1) or (sizeof(uint32) - 1))
++    else:
++      0
++
+ elif defined(windows):
+   import dynlib
+   import ".."/osutils
+-- 
+2.56.0
+
