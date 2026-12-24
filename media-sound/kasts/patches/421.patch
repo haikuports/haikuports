@@ -1,0 +1,160 @@
+From b82310ce68d2733493a5aa1d32b89fc505259050 Mon Sep 17 00:00:00 2001
+From: Bart De Vries <bart@mogwai.be>
+Date: Tue, 15 Dec 2026 18:54:02 +0100
+Subject: [PATCH] Solve colorscheme not being loaded on startup in flatpak
+
+Apparently, ColorSchemer (and hence KColorSchemeManager) needs to run
+before KirigamiAppDefaults but after KAboutData.
+
+BUG: 530326
+---
+ src/main.cpp               | 43 +++++++++++++++++++-------------------
+ src/utils/colorschemer.cpp |  8 +++----
+ src/utils/colorschemer.h   | 16 +++++++++++++-
+ 3 files changed, 41 insertions(+), 26 deletions(-)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index 4bcaf16a..34a774cc 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+  */
+ 
++#include <QByteArray>
+ #include <QCommandLineOption>
+ #include <QCommandLineParser>
+ #include <QFile>
+@@ -98,13 +99,29 @@ int main(int argc, char *argv[])
+     BreezeIcons::initIcons();
+ #endif
+ 
+-    KirigamiAppDefaults::apply(&app);
+-
+-    KLocalizedString::setApplicationDomain("kasts");
++    KLocalizedString::setApplicationDomain(QByteArrayLiteral("kasts"));
+ 
+-    QCoreApplication::setOrganizationName(QStringLiteral("KDE"));
++    // KAboutData doesn't set organizationName yet
++    QCoreApplication::setOrganizationName(QLatin1String("KDE"));
+     QCoreApplication::setOrganizationDomain(QStringLiteral("kde.org"));
+-    QCoreApplication::setApplicationName(QStringLiteral("Kasts"));
++
++    KAboutData about(QStringLiteral("kasts"),
++                     i18n("Kasts"),
++                     QStringLiteral(KASTS_VERSION_STRING),
++                     i18n("Podcast Player"),
++                     KAboutLicense::GPL,
++                     i18n("© 2020–2026 KDE Community"));
++    about.addAuthor(i18n("Tobias Fella"), QString(), QStringLiteral("tobias.fella@kde.org"), QStringLiteral("https://tobiasfella.de"));
++    about.addAuthor(i18n("Bart De Vries"), QString(), QStringLiteral("bart@mogwai.be"));
++    about.setOrganizationDomain("kde.org");
++    KAboutData::setApplicationData(about);
++
++    Q_UNUSED(ColorSchemer::instance());
++    KirigamiAppDefaults::apply(&app);
++
++#ifndef Q_OS_ANDROID
++    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("kasts")));
++#endif
+ 
+     // migrate settings to new location
+     {
+@@ -155,20 +172,6 @@ int main(int argc, char *argv[])
+                                      QStringLiteral("none"));
+     parser.addOption(addFeedOption);
+ 
+-    KAboutData about(QStringLiteral("kasts"),
+-                     i18n("Kasts"),
+-                     QStringLiteral(KASTS_VERSION_STRING),
+-                     i18n("Podcast Player"),
+-                     KAboutLicense::GPL,
+-                     i18n("© 2020–2025 KDE Community"));
+-    about.addAuthor(i18n("Tobias Fella"), QString(), QStringLiteral("tobias.fella@kde.org"), QStringLiteral("https://tobiasfella.de"));
+-    about.addAuthor(i18n("Bart De Vries"), QString(), QStringLiteral("bart@mogwai.be"));
+-    KAboutData::setApplicationData(about);
+-
+-#ifndef Q_OS_ANDROID
+-    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("kasts")));
+-#endif
+-
+ #ifdef HAVE_KDBUSADDONS
+     KDBusService service(KDBusService::Unique);
+     QObject::connect(&service, &KDBusService::activateRequested, &engine, [&engine](const QStringList &arguments, const QString &workingDirectory) {
+@@ -199,8 +202,6 @@ int main(int argc, char *argv[])
+     }
+     about.processCommandLine(&parser);
+ 
+-    ColorSchemer colorschemer;
+-
+     // Workaround to don't get the app to silently quit when minimized to tray
+     app.setQuitLockEnabled(false);
+ 
+diff --git a/src/utils/colorschemer.cpp b/src/utils/colorschemer.cpp
+index dd138b6d..5e1bd90d 100644
+--- a/src/utils/colorschemer.cpp
++++ b/src/utils/colorschemer.cpp
+@@ -8,8 +8,8 @@
+ 
+ ColorSchemer::ColorSchemer(QObject *parent)
+     : QObject(parent)
++    , m_kColorSchemeManager(KColorSchemeManager::instance())
+ {
+-    KColorSchemeManager::instance();
+ }
+ 
+ ColorSchemer::~ColorSchemer()
+@@ -18,15 +18,15 @@ ColorSchemer::~ColorSchemer()
+ 
+ QAbstractItemModel *ColorSchemer::model() const
+ {
+-    return KColorSchemeManager::instance()->model();
++    return m_kColorSchemeManager->model();
+ }
+ 
+ void ColorSchemer::apply(int idx)
+ {
+-    KColorSchemeManager::instance()->activateScheme(KColorSchemeManager::instance()->model()->index(idx, 0));
++    m_kColorSchemeManager->activateScheme(m_kColorSchemeManager->model()->index(idx, 0));
+ }
+ 
+ int ColorSchemer::indexForCurrentScheme()
+ {
+-    return KColorSchemeManager::instance()->indexForSchemeId(KColorSchemeManager::instance()->activeSchemeId()).row();
++    return m_kColorSchemeManager->indexForSchemeId(m_kColorSchemeManager->activeSchemeId()).row();
+ }
+diff --git a/src/utils/colorschemer.h b/src/utils/colorschemer.h
+index 16a580d5..1913118e 100644
+--- a/src/utils/colorschemer.h
++++ b/src/utils/colorschemer.h
+@@ -31,7 +31,17 @@ class ColorSchemer : public QObject
+     Q_PROPERTY(QAbstractItemModel *model READ model CONSTANT)
+ 
+ public:
+-    explicit ColorSchemer(QObject *parent = nullptr);
++    static ColorSchemer &instance()
++    {
++        static ColorSchemer _instance;
++        return _instance;
++    }
++    static ColorSchemer *create(QQmlEngine *engine, QJSEngine *)
++    {
++        engine->setObjectOwnership(&instance(), QQmlEngine::CppOwnership);
++        return &instance();
++    }
++
+     ~ColorSchemer();
+ 
+     QAbstractItemModel *model() const;
+@@ -49,4 +59,8 @@ public:
+      * @sa KColorScheme
+      */
+     Q_INVOKABLE int indexForCurrentScheme();
++
++private:
++    explicit ColorSchemer(QObject *parent = nullptr);
++    KColorSchemeManager *m_kColorSchemeManager;
+ };
+-- 
+GitLab
+
