@@ -38,3 +38,95 @@ index dd5c0c4..16154ff 100644
 -- 
 2.56.0
 
+From 0f46d6cca17499578fd43c312fed6496be9d4ad8 Mon Sep 17 00:00:00 2001
+From: brian cully <haiku@bjc.spork.org>
+Date: Wed, 23 Dec 2026 10:35:02 -0500
+Subject: [PATCH] wip: fix chipass-proxy on haiku
+
+---
+ src/browser/BrowserHost.cpp            | 11 +++++++++++
+ src/browser/BrowserShared.cpp          |  8 ++++++++
+ src/browser/NativeMessageInstaller.cpp | 11 +++++++++++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/src/browser/BrowserHost.cpp b/src/browser/BrowserHost.cpp
+index a78e9221..e375a416 100644
+--- a/src/browser/BrowserHost.cpp
++++ b/src/browser/BrowserHost.cpp
+@@ -32,6 +32,10 @@
+ #include <sys/socket.h>
+ #endif
+ 
++#ifdef Q_OS_HAIKU
++#include <QFile>
++#endif
++
+ BrowserHost::BrowserHost(QObject* parent)
+     : QObject(parent)
+ {
+@@ -48,6 +52,13 @@ BrowserHost::~BrowserHost()
+ void BrowserHost::start()
+ {
+     if (!m_localServer->isListening()) {
++#ifdef Q_OS_HAIKU
++        // closing the main window on haiku doesn't trigger the socket cleanup
++        // when the app quits, so the socket is left around with nothing listening,
++        // so clean it up every time.
++        QFile socket(BrowserShared::localServerPath());
++        socket.remove();
++#endif
+         m_localServer->listen(BrowserShared::localServerPath());
+     }
+ }
+diff --git a/src/browser/BrowserShared.cpp b/src/browser/BrowserShared.cpp
+index 5e6e089c..693a9a64 100644
+--- a/src/browser/BrowserShared.cpp
++++ b/src/browser/BrowserShared.cpp
+@@ -36,7 +36,15 @@ namespace BrowserShared
+ #else
+         // Locate an appropriate location for the socket that will be accessible outside of the application
+         // sandbox (on platforms which use one).
++#if defined(Q_OS_HAIKU)
++        // Haiku's runtime locations are based on the running application name, and since the socket needs
++        // to be shared between ChiPass and ChiPass-proxy, we can't use it. Instead, use the fallback
++        // behavior of the system tmp directory. Haiku is also (currently) single-user, so this can't
++        // conflict.
++        QString runtimeDir = QStringLiteral("");
++#else
+         QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
++#endif
+         if (runtimeDir.isEmpty()) {
+             // Use a temporary location as a fallback.
+             runtimeDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+diff --git a/src/browser/NativeMessageInstaller.cpp b/src/browser/NativeMessageInstaller.cpp
+index 43cef7fc..c830f0d6 100644
+--- a/src/browser/NativeMessageInstaller.cpp
++++ b/src/browser/NativeMessageInstaller.cpp
+@@ -60,6 +60,15 @@ namespace
+     const QString TARGET_DIR_BRAVE = TARGET_DIR_CHROME;
+     const QString TARGET_DIR_EDGE = QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Edge");
+     const QString TARGET_KEY = QStringLiteral("NativeMessagingHosts/org.keepassxc.keepassxc_browser/Default");
++#elif defined(Q_OS_HAIKU)
++    const QString TARGET_DIR_CHROME = QStringLiteral("/config/settings/google-chrome/NativeMessagingHosts");
++    const QString TARGET_DIR_CHROMIUM = QStringLiteral("/config/settings/chromium/NativeMessagingHosts");
++    const QString TARGET_DIR_FIREFOX = QStringLiteral("/config/settings/Mozilla/native-messaging-hosts");
++    const QString TARGET_DIR_VIVALDI = QStringLiteral("/config/settings/vivaldi/NativeMessagingHosts");
++    const QString TARGET_DIR_TOR_BROWSER =
++        QStringLiteral("/config/settings/TorBrowser/Browser/Mozilla/NativeMessagingHosts");
++    const QString TARGET_DIR_BRAVE = QStringLiteral("/config/settings/BraveSoftware/Brave-Browser/NativeMessagingHosts");
++    const QString TARGET_DIR_EDGE = QStringLiteral("/config/settings/microsoft-edge/NativeMessagingHosts");
+ #else
+     // Maintain this list in sync with `flatpak/manifest.yml`.
+     const QString TARGET_DIR_CHROME = QStringLiteral("/google-chrome/NativeMessagingHosts");
+@@ -319,6 +328,8 @@ QString NativeMessageInstaller::getInstalledProxyPath() const
+     path = constructFlatpakPath();
+ #elif defined(CHIPASS_ENABLE_MULTICALL)
+     path = QCoreApplication::applicationFilePath();
++#elif defined(Q_OS_HAIKU)
++    path = QStringLiteral("/boot/system/bin/ChiPass-proxy");
+ #else
+     path = QCoreApplication::applicationDirPath() + QStringLiteral("/ChiPass-proxy");
+ #ifdef Q_OS_WIN
+-- 
+2.56.1
+
