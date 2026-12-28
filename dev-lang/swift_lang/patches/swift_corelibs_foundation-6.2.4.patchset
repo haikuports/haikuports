@@ -1,0 +1,638 @@
+From d272a0b9294880096d5448d21e3471c027bfcb17 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 26 Dec 2026 13:59:52 +0900
+Subject: [PATCH 1/3] Trivial patches for Haiku port
+
+---
+ Sources/CoreFoundation/CFBundle_InfoPlist.c   |  2 +-
+ Sources/CoreFoundation/CFBundle_Resources.c   |  4 +-
+ Sources/CoreFoundation/CFFileUtilities.c      | 43 ++++++++++++++-----
+ Sources/CoreFoundation/CFNumberFormatter.c    |  4 ++
+ Sources/CoreFoundation/CFPlatform.c           |  8 ++--
+ Sources/CoreFoundation/CFTimeZone.c           |  4 +-
+ .../include/ForSwiftFoundationOnly.h          |  6 +--
+ .../internalInclude/CFBundle_Internal.h       |  2 +-
+ .../internalInclude/CFInternal.h              |  6 +--
+ .../internalInclude/CoreFoundation_Prefix.h   |  2 +-
+ Sources/Foundation/Host.swift                 |  2 +-
+ Sources/Foundation/NSLock.swift               |  2 +-
+ Sources/Foundation/NSPlatform.swift           |  2 +-
+ Sources/Foundation/Port.swift                 |  4 +-
+ Sources/Foundation/Process.swift              |  8 +++-
+ Sources/Foundation/Thread.swift               |  4 +-
+ 16 files changed, 67 insertions(+), 36 deletions(-)
+
+diff --git a/Sources/CoreFoundation/CFBundle_InfoPlist.c b/Sources/CoreFoundation/CFBundle_InfoPlist.c
+index 0c849133..dd7c1445 100644
+--- a/Sources/CoreFoundation/CFBundle_InfoPlist.c
++++ b/Sources/CoreFoundation/CFBundle_InfoPlist.c
+@@ -17,7 +17,7 @@
+ 
+ #if (TARGET_OS_MAC || TARGET_OS_LINUX || TARGET_OS_BSD || TARGET_OS_WASI) && !TARGET_OS_CYGWIN
+ #include <dirent.h>
+-#if TARGET_OS_MAC || TARGET_OS_BSD
++#if TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__HAIKU__))
+ #include <sys/sysctl.h>
+ #endif
+ #include <sys/mman.h>
+diff --git a/Sources/CoreFoundation/CFBundle_Resources.c b/Sources/CoreFoundation/CFBundle_Resources.c
+index f32ce6df..a41eba06 100644
+--- a/Sources/CoreFoundation/CFBundle_Resources.c
++++ b/Sources/CoreFoundation/CFBundle_Resources.c
+@@ -26,13 +26,13 @@
+ #include <errno.h>
+ #include <sys/types.h>
+ 
+-#if (!TARGET_OS_MAC && !TARGET_OS_BSD) || defined(__OpenBSD__)
++#if (!TARGET_OS_MAC && !TARGET_OS_BSD) || defined(__OpenBSD__) || defined(__HAIKU__)
+ #define strnstr(haystack, needle, size) strstr(haystack, needle)
+ #endif
+ 
+ #if TARGET_OS_MAC || TARGET_OS_LINUX || TARGET_OS_BSD
+ #include <unistd.h>
+-#if TARGET_OS_MAC || TARGET_OS_BSD
++#if TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__HAIKU__))
+ #include <sys/sysctl.h>
+ #endif
+ #include <sys/stat.h>
+diff --git a/Sources/CoreFoundation/CFFileUtilities.c b/Sources/CoreFoundation/CFFileUtilities.c
+index c2ab0b9f..11d1729c 100644
+--- a/Sources/CoreFoundation/CFFileUtilities.c
++++ b/Sources/CoreFoundation/CFFileUtilities.c
+@@ -448,12 +448,15 @@ CF_PRIVATE CFMutableArrayRef _CFCreateContentsOfDirectory(CFAllocatorRef alloc,
+             dirURL = CFURLCreateFromFileSystemRepresentation(alloc, (uint8_t *)dirPath, pathLength, true);
+             releaseBase = true;
+         }
+-#if !defined(__OpenBSD__) && !TARGET_OS_WASI
++#if !defined(__OpenBSD__) && !defined(__HAIKU__) && !TARGET_OS_WASI
+         if (dp->d_type == DT_DIR || dp->d_type == DT_UNKNOWN || dp->d_type == DT_LNK || dp->d_type == DT_WHT) {
++#elif defined(__HAIKU__)
++        if (true) {
++            Boolean isDir = false; // UNKNOWN
+ #else
+         if (dp->d_type == DT_DIR || dp->d_type == DT_UNKNOWN || dp->d_type == DT_LNK) {
+-#endif
+             Boolean isDir = (dp->d_type == DT_DIR);
++#endif
+             if (!isDir) {
+                 // Ugh; must stat.
+                 char subdirPath[CFMaxPathLength];
+@@ -465,13 +468,13 @@ CF_PRIVATE CFMutableArrayRef _CFCreateContentsOfDirectory(CFAllocatorRef alloc,
+                     isDir = ((statBuf.st_mode & S_IFMT) == S_IFDIR);
+                 }
+             }
+-#if TARGET_OS_LINUX || TARGET_OS_WASI
++#if TARGET_OS_LINUX || TARGET_OS_WASI || defined(__HAIKU__)
+             fileURL = CFURLCreateFromFileSystemRepresentationRelativeToBase(alloc, (uint8_t *)dp->d_name, namelen, isDir, dirURL);
+ #else
+             fileURL = CFURLCreateFromFileSystemRepresentationRelativeToBase(alloc, (uint8_t *)dp->d_name, dp->d_namlen, isDir, dirURL);
+ #endif
+         } else {
+-#if TARGET_OS_LINUX || TARGET_OS_WASI
++#if TARGET_OS_LINUX || TARGET_OS_WASI || defined(__HAIKU__)
+             fileURL = CFURLCreateFromFileSystemRepresentationRelativeToBase (alloc, (uint8_t *)dp->d_name, namelen, false, dirURL);
+ #else
+             fileURL = CFURLCreateFromFileSystemRepresentationRelativeToBase (alloc, (uint8_t *)dp->d_name, dp->d_namlen, false, dirURL);
+@@ -558,7 +561,7 @@ CF_PRIVATE SInt32 _CFGetPathProperties(CFAllocatorRef alloc, char *path, Boolean
+     
+     if (modTime != NULL) {
+         if (fileExists) {
+-#if TARGET_OS_WIN32 || TARGET_OS_LINUX || TARGET_OS_WASI
++#if TARGET_OS_WIN32 || TARGET_OS_LINUX || TARGET_OS_WASI || defined(__HAIKU__)
+             struct timespec ts = {statBuf.st_mtime, 0};
+ #else
+             struct timespec ts = statBuf.st_mtimespec;
+@@ -1024,7 +1027,7 @@ CF_PRIVATE CFIndex _CFLengthAfterDeletingPathExtension(UniChar *unichars, CFInde
+     return ((0 < start) ? start : length);
+ }
+ 
+-#if TARGET_OS_WIN32
++#if TARGET_OS_WIN32 || defined(__HAIKU__)
+ #define	DT_DIR		 4
+ #define	DT_REG		 8
+ #define	DT_LNK		10
+@@ -1122,12 +1125,16 @@ CF_PRIVATE void _CFIterateDirectory(CFStringRef directoryPath, Boolean appendSla
+                     }
+                 }
+             }
+-#elif TARGET_OS_WASI
++#elif TARGET_OS_WASI || defined(__HAIKU__)
+             CFIndex nameLen = strlen(dent->d_name);
+ #else
+             CFIndex nameLen = dent->d_namlen;
+ #endif
++#ifdef __HAIKU__
++            if (0 == nameLen || ('.' == dent->d_name[0] && (1 == nameLen || (2 == nameLen && '.' == dent->d_name[1]) || '_' == dent->d_name[1]))) {
++#else
+             if (0 == nameLen || 0 == dent->d_fileno || ('.' == dent->d_name[0] && (1 == nameLen || (2 == nameLen && '.' == dent->d_name[1]) || '_' == dent->d_name[1]))) {
++#endif
+                 continue;
+             }
+             
+@@ -1136,7 +1143,7 @@ CF_PRIVATE void _CFIterateDirectory(CFStringRef directoryPath, Boolean appendSla
+             
+             // This buffer has to be 1 bigger than the size of the one in the dirent so we can hold the extra '/' if it's required
+             // Be sure to initialize the first character to null, so that cf_strlcat below works correctly
+-            #if TARGET_OS_WASI
++            #if TARGET_OS_WASI || defined(__HAIKU__)
+             // wasi-libc's dirent.d_name is not a fixed-size array but a pointer, so we need to calculate
+             // the size of buffer at first.
+             size_t d_name_size = nameLen;
+@@ -1189,6 +1196,16 @@ CF_PRIVATE void _CFIterateDirectory(CFStringRef directoryPath, Boolean appendSla
+                 // Regardless if it is a directory or a file, we need to append that result to pathPrefix, if pathPrefix is non-null
+                 
+                 // Do some checks to see if this is a directory, and if so make sure that we honor the appendSlash argument
++#ifdef __HAIKU__
++                struct stat statBuf;
++                char pathToStat[MAXNAMLEN];
++                strncpy(pathToStat, directoryPathBuf, sizeof(pathToStat));
++                cf_strlcat(pathToStat, "/", sizeof(pathToStat));
++                cf_strlcat(pathToStat, dent->d_name, sizeof(pathToStat));
++                if (stat(pathToStat, &statBuf) == 0) {
++                    isDirectory = S_ISDIR(statBuf.st_mode);
++                }
++#else
+                 if (dent->d_type == DT_DIR) {
+                     isDirectory = true;
+                 }
+@@ -1205,6 +1222,7 @@ CF_PRIVATE void _CFIterateDirectory(CFStringRef directoryPath, Boolean appendSla
+                         isDirectory = S_ISDIR(statBuf.st_mode);
+                     }
+                 }
++#endif
+ #endif
+             }
+             
+@@ -1233,8 +1251,13 @@ CF_PRIVATE void _CFIterateDirectory(CFStringRef directoryPath, Boolean appendSla
+                 // Don't call the block with a NULL fileNameWithPrefix either - but here we can fallback to the fileName
+                 fileNameWithPrefix = CFRetain(fileName);
+             }
+-            
+-            Boolean result = fileHandler(fileName, fileNameWithPrefix, dent->d_type);
++
++#ifdef __HAIKU__
++            uint8_t fileType = DT_UNKNOWN;
++#else
++            uint8_t fileType = dent->d_type;
++#endif
++            Boolean result = fileHandler(fileName, fileNameWithPrefix, fileType);
+             
+             CFRelease(fileName);
+             CFRelease(fileNameWithPrefix);
+diff --git a/Sources/CoreFoundation/CFNumberFormatter.c b/Sources/CoreFoundation/CFNumberFormatter.c
+index 5bdde6f5..2868477b 100644
+--- a/Sources/CoreFoundation/CFNumberFormatter.c
++++ b/Sources/CoreFoundation/CFNumberFormatter.c
+@@ -700,7 +700,11 @@ Boolean CFNumberFormatterGetValueFromString(CFNumberFormatterRef formatter, CFSt
+         if (!U_FAILURE(status) && 0 < len && integerOnly) {
+ 	    char *endptr = NULL;
+ 	    errno = 0;
++#ifdef __HAIKU__
++	    dreti = strtoll(buffer, &endptr, 10);
++#else
+ 	    dreti = strtoll_l(buffer, &endptr, 10, NULL);
++#endif
+ 	    if (!(errno == 0 && *endptr == '\0')) status = U_INVALID_FORMAT_ERROR;
+ 	}
+ 	if (!U_FAILURE(status) && 0 < len) {
+diff --git a/Sources/CoreFoundation/CFPlatform.c b/Sources/CoreFoundation/CFPlatform.c
+index 926b29ff..a26ae3d3 100644
+--- a/Sources/CoreFoundation/CFPlatform.c
++++ b/Sources/CoreFoundation/CFPlatform.c
+@@ -308,7 +308,7 @@ const char *_CFProcessPath(void) {
+ 
+ #if TARGET_OS_MAC || TARGET_OS_WIN32 || TARGET_OS_BSD
+ CF_CROSS_PLATFORM_EXPORT Boolean _CFIsMainThread(void) {
+-#if defined(__OpenBSD__) || defined(__FreeBSD__)
++#if defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__HAIKU__)
+     return pthread_equal(pthread_self(), _CFMainPThread) != 0;
+ #else
+     return pthread_main_np() == 1;
+@@ -1841,7 +1841,7 @@ CF_CROSS_PLATFORM_EXPORT int _CFThreadSetName(_CFThreadRef thread, const char *_
+     free(pszThreadDescription);
+ 
+     return 0;
+-#elif TARGET_OS_LINUX
++#elif TARGET_OS_LINUX || defined(__HAIKU__)
+     return pthread_setname_np(thread, name);
+ #elif TARGET_OS_BSD
+     pthread_set_name_np(thread, name);
+@@ -1868,7 +1868,7 @@ CF_CROSS_PLATFORM_EXPORT int _CFThreadGetName(char *buf, int length) {
+     memcpy(buf, buffer, sz);
+     buf[sz] = 0;
+     return 0;
+-#elif TARGET_OS_LINUX
++#elif TARGET_OS_LINUX || defined(__HAIKU__)
+     return pthread_getname_np(pthread_self(), buf, length);
+ #elif TARGET_OS_BSD
+     pthread_get_name_np(pthread_self(), buf, length);
+@@ -1937,7 +1937,7 @@ int _CFOpenFile(const char *path, int opts) {
+ }
+ 
+ CF_CROSS_PLATFORM_EXPORT void *_CFReallocf(void *ptr, size_t size) {
+-#if TARGET_OS_WIN32 || TARGET_OS_LINUX || TARGET_OS_WASI || defined(__OpenBSD__)
++#if TARGET_OS_WIN32 || TARGET_OS_LINUX || TARGET_OS_WASI || defined(__OpenBSD__) || defined(__HAIKU__)
+     void *mem = realloc(ptr, size);
+     if (mem == NULL && ptr != NULL && size != 0) {
+         free(ptr);
+diff --git a/Sources/CoreFoundation/CFTimeZone.c b/Sources/CoreFoundation/CFTimeZone.c
+index 29f59b3b..f94afc45 100644
+--- a/Sources/CoreFoundation/CFTimeZone.c
++++ b/Sources/CoreFoundation/CFTimeZone.c
+@@ -28,9 +28,9 @@
+ #if TARGET_OS_MAC || TARGET_OS_LINUX || TARGET_OS_BSD || TARGET_OS_WASI
+ #include <dirent.h>
+ #include <unistd.h>
+-#if !TARGET_OS_ANDROID && !TARGET_OS_WASI
++#if !TARGET_OS_ANDROID && !TARGET_OS_WASI && !defined(__HAIKU__)
+ #include <sys/fcntl.h>
+-#elif TARGET_OS_WASI
++#elif TARGET_OS_WASI || defined(__HAIKU__)
+ #include <fcntl.h>
+ #else
+ #include <sys/endian.h>
+diff --git a/Sources/CoreFoundation/include/ForSwiftFoundationOnly.h b/Sources/CoreFoundation/include/ForSwiftFoundationOnly.h
+index 53a5d560..1f6d846b 100644
+--- a/Sources/CoreFoundation/include/ForSwiftFoundationOnly.h
++++ b/Sources/CoreFoundation/include/ForSwiftFoundationOnly.h
+@@ -565,7 +565,7 @@ CF_CROSS_PLATFORM_EXPORT int _CFOpenFile(const char *path, int opts);
+ static inline int _direntNameLength(struct dirent *entry) {
+ #ifdef _D_EXACT_NAMLEN  // defined on Linux
+     return _D_EXACT_NAMLEN(entry);
+-#elif TARGET_OS_LINUX || TARGET_OS_ANDROID || TARGET_OS_WASI
++#elif TARGET_OS_LINUX || TARGET_OS_ANDROID || TARGET_OS_WASI || defined(__HAIKU__)
+     return strlen(entry->d_name);
+ #else
+     return entry->d_namlen;
+@@ -578,7 +578,7 @@ static inline char *_direntName(struct dirent *entry) {
+ 
+ // major() and minor() might be implemented as macros or functions.
+ static inline unsigned int _dev_major(dev_t rdev) {
+-#if !TARGET_OS_WASI
++#if !(TARGET_OS_WASI || defined(__HAIKU__))
+     return major(rdev);
+ #else
+     // WASI does not have device numbers
+@@ -587,7 +587,7 @@ static inline unsigned int _dev_major(dev_t rdev) {
+ }
+ 
+ static inline unsigned int _dev_minor(dev_t rdev) {
+-#if !TARGET_OS_WASI
++#if !(TARGET_OS_WASI || defined(__HAIKU__))
+     return minor(rdev);
+ #else
+     // WASI does not have device numbers
+diff --git a/Sources/CoreFoundation/internalInclude/CFBundle_Internal.h b/Sources/CoreFoundation/internalInclude/CFBundle_Internal.h
+index b087fca1..12117c7a 100644
+--- a/Sources/CoreFoundation/internalInclude/CFBundle_Internal.h
++++ b/Sources/CoreFoundation/internalInclude/CFBundle_Internal.h
+@@ -431,7 +431,7 @@ CF_PRIVATE const CFStringRef _kCFBundleUseAppleLocalizationsKey;
+ // The buffer must be PATH_MAX long or more.
+ static bool _CFGetPathFromFileDescriptor(int fd, char *path);
+ 
+-#if TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__OpenBSD__) && !defined(__FreeBSD__))
++#if TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__OpenBSD__) && !defined(__FreeBSD__) && !defined(__HAIKU__))
+ 
+ static bool _CFGetPathFromFileDescriptor(int fd, char *path) {
+     return fcntl(fd, F_GETPATH, path) != -1;
+diff --git a/Sources/CoreFoundation/internalInclude/CFInternal.h b/Sources/CoreFoundation/internalInclude/CFInternal.h
+index a3487931..136e4dfd 100644
+--- a/Sources/CoreFoundation/internalInclude/CFInternal.h
++++ b/Sources/CoreFoundation/internalInclude/CFInternal.h
+@@ -103,7 +103,7 @@ CF_EXTERN_C_BEGIN
+ 
+ #if TARGET_OS_MAC || TARGET_OS_LINUX || TARGET_OS_BSD || TARGET_OS_WASI
+ 
+-#if TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__OpenBSD__)) || TARGET_OS_ANDROID
++#if TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__OpenBSD__) && !defined(__HAIKU__)) || TARGET_OS_ANDROID
+ #include <xlocale.h>
+ #endif // TARGET_OS_MAC || (TARGET_OS_BSD && !defined(__OpenBSD__)) || TARGET_OS_ANDROID
+ 
+@@ -830,8 +830,8 @@ CF_PRIVATE CFIndex _CFStartOfPathExtension2(CFStringRef path);
+ CF_EXPORT CFIndex _CFLengthAfterDeletingPathExtension(UniChar *unichars, CFIndex length);
+ CF_PRIVATE CFArrayRef _CFCreateCFArrayByTokenizingString(const char *values, char delimiter);
+ 
+-#if __BLOCKS__
+-#if TARGET_OS_WIN32
++#if __BLOCKS__ || defined(__HAIKU__)
++#if TARGET_OS_WIN32 || defined(__HAIKU__)
+ #define	DT_DIR		 4
+ #define	DT_REG		 8
+ #define DT_LNK          10
+diff --git a/Sources/CoreFoundation/internalInclude/CoreFoundation_Prefix.h b/Sources/CoreFoundation/internalInclude/CoreFoundation_Prefix.h
+index 1cbefad2..eada3709 100644
+--- a/Sources/CoreFoundation/internalInclude/CoreFoundation_Prefix.h
++++ b/Sources/CoreFoundation/internalInclude/CoreFoundation_Prefix.h
+@@ -275,7 +275,7 @@ CF_INLINE uint64_t mach_absolute_time() {
+ #define malloc_default_zone() (void *)0
+ #endif // TARGET_OS_LINUX || TARGET_OS_BSD || TARGET_OS_WIN32 || TARGET_OS_WASI
+ 
+-#if TARGET_OS_LINUX || TARGET_OS_WIN32 || defined(__OpenBSD__) || TARGET_OS_WASI
++#if TARGET_OS_LINUX || TARGET_OS_WIN32 || defined(__OpenBSD__) || defined(__HAIKU__) || TARGET_OS_WASI
+ #define strtod_l(a,b,locale) strtod(a,b)
+ #define strtoul_l(a,b,c,locale) strtoul(a,b,c)
+ #define strtol_l(a,b,c,locale) strtol(a,b,c)
+diff --git a/Sources/Foundation/Host.swift b/Sources/Foundation/Host.swift
+index 1a4aeb41..aac7b594 100644
+--- a/Sources/Foundation/Host.swift
++++ b/Sources/Foundation/Host.swift
+@@ -295,7 +295,7 @@ open class Host: NSObject {
+             }
+             var hints = addrinfo()
+             hints.ai_family = PF_UNSPEC
+-#if os(macOS) || os(iOS) || os(Android) || os(OpenBSD) || canImport(Musl) || os(FreeBSD)
++#if os(macOS) || os(iOS) || os(Android) || os(OpenBSD) || canImport(Musl) || os(FreeBSD) || os(Haiku)
+             hints.ai_socktype = SOCK_STREAM
+ #else
+             hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+diff --git a/Sources/Foundation/NSLock.swift b/Sources/Foundation/NSLock.swift
+index 938074d9..258590d7 100644
+--- a/Sources/Foundation/NSLock.swift
++++ b/Sources/Foundation/NSLock.swift
+@@ -289,7 +289,7 @@ open class NSRecursiveLock: NSObject, NSLocking, @unchecked Sendable {
+         InitializeConditionVariable(timeoutCond)
+         InitializeSRWLock(timeoutMutex)
+ #else
+-#if CYGWIN || os(OpenBSD) || os(FreeBSD)
++#if CYGWIN || os(OpenBSD) || os(FreeBSD) || os(Haiku)
+         var attrib : pthread_mutexattr_t? = nil
+ #else
+         var attrib = pthread_mutexattr_t()
+diff --git a/Sources/Foundation/NSPlatform.swift b/Sources/Foundation/NSPlatform.swift
+index 522375be..2b424264 100644
+--- a/Sources/Foundation/NSPlatform.swift
++++ b/Sources/Foundation/NSPlatform.swift
+@@ -9,7 +9,7 @@
+ 
+ #if os(macOS) || os(iOS)
+ fileprivate let _NSPageSize = Int(vm_page_size)
+-#elseif os(Linux) || os(Android) || os(OpenBSD) || os(FreeBSD)
++#elseif os(Linux) || os(Android) || os(OpenBSD) || os(FreeBSD) || os(Haiku)
+ #if canImport(Android)
+ @preconcurrency import Android
+ #endif
+diff --git a/Sources/Foundation/Port.swift b/Sources/Foundation/Port.swift
+index 7dc582b3..2b28f987 100644
+--- a/Sources/Foundation/Port.swift
++++ b/Sources/Foundation/Port.swift
+@@ -107,7 +107,7 @@ fileprivate let FOUNDATION_SOCK_STREAM = SOCK_STREAM
+ fileprivate let FOUNDATION_IPPROTO_TCP = IPPROTO_TCP
+ #endif
+ 
+-#if canImport(Glibc) && !os(OpenBSD) && !os(FreeBSD)
++#if canImport(Glibc) && !os(OpenBSD) && !os(FreeBSD) && !os(Haiku)
+ @preconcurrency import Glibc
+ fileprivate let FOUNDATION_SOCK_STREAM = Int32(SOCK_STREAM.rawValue)
+ fileprivate let FOUNDATION_IPPROTO_TCP = Int32(IPPROTO_TCP)
+@@ -119,7 +119,7 @@ fileprivate let FOUNDATION_SOCK_STREAM = Int32(SOCK_STREAM)
+ fileprivate let FOUNDATION_IPPROTO_TCP = Int32(IPPROTO_TCP)
+ #endif
+ 
+-#if canImport(Glibc) && (os(OpenBSD) || os(FreeBSD))
++#if canImport(Glibc) && (os(OpenBSD) || os(FreeBSD) || os(Haiku))
+ @preconcurrency import Glibc
+ fileprivate let FOUNDATION_SOCK_STREAM = Int32(SOCK_STREAM)
+ fileprivate let FOUNDATION_IPPROTO_TCP = Int32(IPPROTO_TCP)
+diff --git a/Sources/Foundation/Process.swift b/Sources/Foundation/Process.swift
+index 5ebcbd51..dd01e396 100644
+--- a/Sources/Foundation/Process.swift
++++ b/Sources/Foundation/Process.swift
+@@ -73,6 +73,7 @@ extension CFSocketError {
+ }
+ 
+ #if !canImport(Darwin) && !os(Windows)
++#if !os(Haiku)
+ private func findMaximumOpenFromProcSelfFD() -> CInt? {
+     guard let dirPtr = opendir("/proc/self/fd") else {
+         return nil
+@@ -92,12 +93,15 @@ private func findMaximumOpenFromProcSelfFD() -> CInt? {
+ 
+     return highestFDSoFar
+ }
++#endif
+ 
+ func findMaximumOpenFD() -> CInt {
++#if !os(Haiku)
+     if let maxFD = findMaximumOpenFromProcSelfFD() {
+         // the precise method worked, let's return this fd.
+         return maxFD
+     }
++#endif
+ 
+     // We don't have /proc, let's go with the best estimate.
+ #if os(Linux)
+@@ -781,7 +785,7 @@ open class Process: NSObject, @unchecked Sendable {
+         }
+ 
+         var taskSocketPair : [Int32] = [0, 0]
+-#if os(macOS) || os(iOS) || os(Android) || os(OpenBSD) || os(FreeBSD) || canImport(Musl)
++#if os(macOS) || os(iOS) || os(Android) || os(OpenBSD) || os(FreeBSD) || os(Haiku) || canImport(Musl)
+         socketpair(AF_UNIX, SOCK_STREAM, 0, &taskSocketPair)
+ #else
+         socketpair(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0, &taskSocketPair)
+@@ -938,7 +942,7 @@ open class Process: NSObject, @unchecked Sendable {
+             useFallbackChdir = false
+         }
+ 
+-#if canImport(Darwin) || os(Android) || os(OpenBSD) || os(FreeBSD)
++#if canImport(Darwin) || os(Android) || os(OpenBSD) || os(FreeBSD) || os(Haiku)
+         var spawnAttrs: posix_spawnattr_t? = nil
+ #else
+         var spawnAttrs: posix_spawnattr_t = posix_spawnattr_t()
+diff --git a/Sources/Foundation/Thread.swift b/Sources/Foundation/Thread.swift
+index ac1aa0ee..379ac61c 100644
+--- a/Sources/Foundation/Thread.swift
++++ b/Sources/Foundation/Thread.swift
+@@ -226,7 +226,7 @@ open class Thread : NSObject {
+         get { _attrStorage.value }
+         set { _attrStorage.value = newValue }
+     }
+-#elseif CYGWIN || os(OpenBSD) || os(FreeBSD)
++#elseif CYGWIN || os(OpenBSD) || os(FreeBSD) || os(Haiku)
+     internal var _attr : pthread_attr_t? = nil
+ #else
+     internal var _attr = pthread_attr_t()
+@@ -266,7 +266,7 @@ open class Thread : NSObject {
+             _status = .finished
+             return
+         }
+-#if CYGWIN || os(OpenBSD) || os(FreeBSD)
++#if CYGWIN || os(OpenBSD) || os(FreeBSD) || os(Haiku)
+         if let attr = self._attr {
+             _thread = self.withRetainedReference {
+               return _CFThreadCreate(attr, NSThreadStart, $0)
+-- 
+2.56.1
+
+
+From 5704a52c83cbf749d955bd1e4fbca3e40698fac3 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 26 Dec 2026 14:02:09 +0900
+Subject: [PATCH 2/3] Workaround of ClangImporter 'unavailable: structure not
+ supported' error for Haiku port
+
+---
+ Sources/Foundation/FoundationErrors.swift     | 21 +++++++++++++++++++
+ .../URLSession/libcurl/MultiHandle.swift      |  7 ++++++-
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/Sources/Foundation/FoundationErrors.swift b/Sources/Foundation/FoundationErrors.swift
+index ddd21cf1..d76af4ca 100644
+--- a/Sources/Foundation/FoundationErrors.swift
++++ b/Sources/Foundation/FoundationErrors.swift
+@@ -168,6 +168,27 @@ public var NSCoderReadCorruptError: Int                      { return CocoaError
+ 
+ public var NSCoderValueNotFoundError: Int                    { return CocoaError.Code.coderValueNotFound.rawValue }
+ 
++#if os(Haiku)
++// Workaround of ClangImporter 'unavailable: structure not supported' error
++internal let EACCES          = POSIXErrorCode.EACCES.rawValue
++internal let EINVAL          = POSIXErrorCode.EINVAL.rawValue
++internal let EINTR           = POSIXErrorCode.EINTR.rawValue
++internal let EPERM           = POSIXErrorCode.EPERM.rawValue
++internal let EFAULT          = POSIXErrorCode.EFAULT.rawValue
++internal let EEXIST          = POSIXErrorCode.EEXIST.rawValue
++internal let ENOENT          = POSIXErrorCode.ENOENT.rawValue
++internal let ENAMETOOLONG    = POSIXErrorCode.ENAMETOOLONG.rawValue
++internal let ENOSPC          = POSIXErrorCode.ENOSPC.rawValue
++internal let ENOTDIR         = POSIXErrorCode.ENOTDIR.rawValue
++internal let EROFS           = POSIXErrorCode.EROFS.rawValue
++internal let EISDIR          = POSIXErrorCode.EISDIR.rawValue
++internal let EMFILE          = POSIXErrorCode.EMFILE.rawValue
++internal let EFBIG           = POSIXErrorCode.EFBIG.rawValue
++internal let ENFILE          = POSIXErrorCode.ENFILE.rawValue
++internal let ENOSYS          = POSIXErrorCode.ENOSYS.rawValue
++internal let EDQUOT          = POSIXErrorCode.EDQUOT.rawValue
++#endif
++
+ internal func _NSErrorWithErrno(_ posixErrno : Int32, reading : Bool, path : String? = nil, url : URL? = nil, extraUserInfo : [String : Any]? = nil) -> NSError {
+     var cocoaError : CocoaError.Code
+     if reading {
+diff --git a/Sources/FoundationNetworking/URLSession/libcurl/MultiHandle.swift b/Sources/FoundationNetworking/URLSession/libcurl/MultiHandle.swift
+index 67f77f4b..d87fe49c 100644
+--- a/Sources/FoundationNetworking/URLSession/libcurl/MultiHandle.swift
++++ b/Sources/FoundationNetworking/URLSession/libcurl/MultiHandle.swift
+@@ -25,7 +25,12 @@ import Foundation
+ @_implementationOnly import _CFURLSessionInterface
+ import Dispatch
+ 
+-
++#if os(Haiku)
++// Workaround of ClangImporter 'unavailable: structure not supported' error
++internal let ETIMEDOUT       = POSIXErrorCode.ETIMEDOUT.rawValue
++internal let ECONNRESET      = POSIXErrorCode.ECONNRESET.rawValue
++internal let ECONNREFUSED    = POSIXErrorCode.ECONNREFUSED.rawValue
++#endif
+ 
+ extension URLSession {
+     /// Minimal wrapper around [curl multi interface](https://curl.haxx.se/libcurl/c/libcurl-multi.html).
+-- 
+2.56.1
+
+
+From 205e41321030bcdba5889c254934ed62ff7cae76 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 26 Dec 2026 14:09:33 +0900
+Subject: [PATCH 3/3] Stubbed out some complex parts for Haiku
+
+---
+ Sources/CoreFoundation/CFRunLoop.c         | 18 +++++++++++++++---
+ Sources/Foundation/FileManager+POSIX.swift |  3 +++
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/Sources/CoreFoundation/CFRunLoop.c b/Sources/CoreFoundation/CFRunLoop.c
+index 3a6a0aaa..56cd3310 100644
+--- a/Sources/CoreFoundation/CFRunLoop.c
++++ b/Sources/CoreFoundation/CFRunLoop.c
+@@ -533,6 +533,9 @@ static __CFPort mk_timer_create(__CFPortSet parent) {
+ }
+ 
+ static kern_return_t mk_timer_arm(__CFPort timer, int64_t expire_tsr) {
++#ifdef __HAIKU__
++    // TODO: implement
++#else
+     uint64_t now = mach_absolute_time();
+     uint64_t expire_time = __CFTSRToNanoseconds(expire_tsr);
+     int64_t duration = 0;
+@@ -554,10 +557,14 @@ static kern_return_t mk_timer_arm(__CFPort timer, int64_t expire_tsr) {
+     int kq = __CFPORT_TIMER_UNPACK_KQ(timer);
+     int r = kevent(kq, &tev, 1, NULL, 0, NULL);
+ 
++#endif
+     return KERN_SUCCESS;
+ }
+ 
+ static kern_return_t mk_timer_cancel(__CFPort timer, const void *unused) {
++#ifdef __HAIKU__
++    // TODO: implement
++#else
+     int id = __CFPORT_TIMER_UNPACK_ID(timer);
+     struct kevent tev;
+     EV_SET(
+@@ -572,10 +579,14 @@ static kern_return_t mk_timer_cancel(__CFPort timer, const void *unused) {
+     int kq = __CFPORT_TIMER_UNPACK_KQ(timer);
+     int r = kevent(kq, &tev, 1, NULL, 0, NULL);
+ 
++#endif
+     return KERN_SUCCESS;
+ }
+ 
+ static kern_return_t mk_timer_destroy(__CFPort timer) {
++#ifdef __HAIKU__
++    // TODO: implement
++#else
+     int id = __CFPORT_TIMER_UNPACK_ID(timer);
+     struct kevent tev;
+     EV_SET(
+@@ -590,6 +601,7 @@ static kern_return_t mk_timer_destroy(__CFPort timer) {
+     int kq = __CFPORT_TIMER_UNPACK_KQ(timer);
+     int r = kevent(kq, &tev, 1, NULL, 0, NULL);
+ 
++#endif
+     ident--;
+     return KERN_SUCCESS;
+ }
+@@ -1168,7 +1180,7 @@ static Boolean __CFRunLoopModeIsEmpty(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFR
+     if (0 != rlm->_msgQMask) return false;
+ #endif
+ #if __HAS_DISPATCH__
+-    Boolean libdispatchQSafe = pthread_main_np() == 1 && ((HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && NULL == previousMode) || (!HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && 0 == _CFGetTSD(__CFTSDKeyIsInGCDMainQ)));
++    Boolean libdispatchQSafe = _CFIsMainThread() && ((HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && NULL == previousMode) || (!HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && 0 == _CFGetTSD(__CFTSDKeyIsInGCDMainQ)));
+     if (libdispatchQSafe && (CFRunLoopGetMain() == rl) && CFSetContainsValue(rl->_commonModes, rlm->_name)) return false; // represents the libdispatch main queue
+ #endif
+     if (NULL != rlm->_sources0 && 0 < CFSetGetCount(rlm->_sources0)) return false;
+@@ -2945,7 +2957,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+     
+ #if __HAS_DISPATCH__
+     __CFPort dispatchPort = CFPORT_NULL;
+-    Boolean libdispatchQSafe = (pthread_main_np() == 1) && ((HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && NULL == previousMode) || (!HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && 0 == _CFGetTSD(__CFTSDKeyIsInGCDMainQ)));
++    Boolean libdispatchQSafe = _CFIsMainThread() && ((HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && NULL == previousMode) || (!HANDLE_DISPATCH_ON_BASE_INVOCATION_ONLY && 0 == _CFGetTSD(__CFTSDKeyIsInGCDMainQ)));
+     if (libdispatchQSafe && (CFRunLoopGetMain() == rl) && CFSetContainsValue(rl->_commonModes, rlm->_name)) dispatchPort = _dispatch_get_main_queue_port_4CF();
+ #endif
+     
+@@ -2969,7 +2981,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+     } else if (seconds <= TIMER_INTERVAL_LIMIT) {
+         termTSR = startTSR + __CFTimeIntervalToTSR(seconds);
+ #if __HAS_DISPATCH__
+-	dispatch_queue_t queue = (pthread_main_np() == 1) ? __CFDispatchQueueGetGenericMatchingMain() : __CFDispatchQueueGetGenericBackground();
++	dispatch_queue_t queue = _CFIsMainThread() ? __CFDispatchQueueGetGenericMatchingMain() : __CFDispatchQueueGetGenericBackground();
+ 	timeout_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+ 
+         CFRetain(rl);
+diff --git a/Sources/Foundation/FileManager+POSIX.swift b/Sources/Foundation/FileManager+POSIX.swift
+index c16f9b39..54a5ddb5 100644
+--- a/Sources/Foundation/FileManager+POSIX.swift
++++ b/Sources/Foundation/FileManager+POSIX.swift
+@@ -145,6 +145,9 @@ extension FileManager {
+             }
+             fd += 1
+         }
++#elseif os(Haiku)
++        // TODO: implement
++        urls.append(URL(fileURLWithPath: "/", isDirectory: true))
+ #else
+ #error("Requires a platform-specific implementation")
+ #endif
+-- 
+2.56.1
+

@@ -1,0 +1,1530 @@
+From 6569e9084e7089d8216f7eff83d159e0a343ab24 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Tue, 8 Dec 2026 21:26:26 +0900
+Subject: [PATCH 1/6] Copy event_poll.c from event_epoll.c as a base
+
+---
+ src/event/event_poll.c | 726 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 726 insertions(+)
+ create mode 100644 src/event/event_poll.c
+
+diff --git a/src/event/event_poll.c b/src/event/event_poll.c
+new file mode 100644
+index 0000000..f31d13e
+--- /dev/null
++++ b/src/event/event_poll.c
+@@ -0,0 +1,726 @@
++/*
++ * Copyright (c) 2016 Apple Inc. All rights reserved.
++ *
++ * @APPLE_APACHE_LICENSE_HEADER_START@
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ *
++ * @APPLE_APACHE_LICENSE_HEADER_END@
++ */
++
++
++#include "internal.h"
++#if DISPATCH_EVENT_BACKEND_EPOLL
++#include <linux/sockios.h>
++#include <sys/epoll.h>
++#include <sys/eventfd.h>
++#include <sys/signalfd.h>
++#include <sys/timerfd.h>
++
++#ifndef EPOLLFREE
++#define EPOLLFREE 0x4000
++#endif
++
++#if !DISPATCH_USE_MGR_THREAD
++#error unsupported configuration
++#endif
++
++#define DISPATCH_EPOLL_MAX_EVENT_COUNT 16
++
++enum {
++	DISPATCH_EPOLL_EVENTFD         = 0x0001,
++	DISPATCH_EPOLL_CLOCK_WALL      = 0x0002,
++	DISPATCH_EPOLL_CLOCK_UPTIME    = 0x0003,
++	DISPATCH_EPOLL_CLOCK_MONOTONIC = 0x0004,
++};
++
++typedef struct dispatch_muxnote_s {
++	LIST_ENTRY(dispatch_muxnote_s) dmn_list;
++	LIST_HEAD(, dispatch_unote_linkage_s) dmn_readers_head;
++	LIST_HEAD(, dispatch_unote_linkage_s) dmn_writers_head;
++	int       dmn_fd;
++	uint32_t  dmn_ident;
++	uint32_t  dmn_events;
++	uint16_t  dmn_disarmed_events;
++	int8_t    dmn_filter;
++	bool      dmn_skip_outq_ioctl : 1;
++	bool      dmn_skip_inq_ioctl : 1;
++} *dispatch_muxnote_t;
++
++typedef struct dispatch_epoll_timeout_s {
++	int       det_fd;
++	uint16_t  det_ident;
++	bool      det_registered;
++	bool      det_armed;
++} *dispatch_epoll_timeout_t;
++
++static int _dispatch_epfd, _dispatch_eventfd;
++
++static dispatch_once_t epoll_init_pred;
++static void _dispatch_epoll_init(void *);
++
++static LIST_HEAD(dispatch_muxnote_bucket_s, dispatch_muxnote_s)
++_dispatch_sources[DSL_HASH_SIZE];
++
++#define DISPATCH_EPOLL_TIMEOUT_INITIALIZER(clock) \
++	[DISPATCH_CLOCK_##clock] = { \
++		.det_fd = -1, \
++		.det_ident = DISPATCH_EPOLL_CLOCK_##clock, \
++	}
++static struct dispatch_epoll_timeout_s _dispatch_epoll_timeout[] = {
++	DISPATCH_EPOLL_TIMEOUT_INITIALIZER(WALL),
++	DISPATCH_EPOLL_TIMEOUT_INITIALIZER(UPTIME),
++	DISPATCH_EPOLL_TIMEOUT_INITIALIZER(MONOTONIC),
++};
++
++#pragma mark dispatch_muxnote_t
++
++DISPATCH_ALWAYS_INLINE
++static inline uint32_t
++_dispatch_muxnote_armed_events(dispatch_muxnote_t dmn)
++{
++	return dmn->dmn_events & ~dmn->dmn_disarmed_events;
++}
++
++DISPATCH_ALWAYS_INLINE
++static inline struct dispatch_muxnote_bucket_s *
++_dispatch_muxnote_bucket(uint32_t ident)
++{
++	return &_dispatch_sources[DSL_HASH(ident)];
++}
++#define _dispatch_unote_muxnote_bucket(du) \
++	_dispatch_muxnote_bucket(du._du->du_ident)
++
++DISPATCH_ALWAYS_INLINE
++static inline dispatch_muxnote_t
++_dispatch_muxnote_find(struct dispatch_muxnote_bucket_s *dmb,
++		uint32_t ident, int8_t filter)
++{
++	dispatch_muxnote_t dmn;
++	if (filter == EVFILT_WRITE) filter = EVFILT_READ;
++	LIST_FOREACH(dmn, dmb, dmn_list) {
++		if (dmn->dmn_ident == ident && dmn->dmn_filter == filter) {
++			break;
++		}
++	}
++	return dmn;
++}
++#define _dispatch_unote_muxnote_find(dmb, du) \
++		_dispatch_muxnote_find(dmb, du._du->du_ident, du._du->du_filter)
++
++static void
++_dispatch_muxnote_dispose(dispatch_muxnote_t dmn)
++{
++	if (dmn->dmn_filter != EVFILT_READ || (uint32_t)dmn->dmn_fd != dmn->dmn_ident) {
++		close(dmn->dmn_fd);
++	}
++	free(dmn);
++}
++
++static pthread_t manager_thread;
++
++static void
++_dispatch_muxnote_signal_block_and_raise(int signo)
++{
++	// On linux, for signals to be delivered to the signalfd, signals
++	// must be blocked, else any thread that hasn't them blocked may
++	// receive them.  Fix that by lazily noticing, blocking said signal,
++	// and raising the signal again when it happens
++	_dispatch_sigmask();
++	pthread_kill(manager_thread, signo);
++}
++
++static dispatch_muxnote_t
++_dispatch_muxnote_create(dispatch_unote_t du, uint32_t events)
++{
++	static sigset_t signals_with_unotes;
++	static struct sigaction sa = {
++		.sa_handler = _dispatch_muxnote_signal_block_and_raise,
++		.sa_flags = SA_RESTART,
++	};
++
++	dispatch_muxnote_t dmn;
++	struct stat sb;
++	int fd = (int)du._du->du_ident;
++	int8_t filter = du._du->du_filter;
++	bool skip_outq_ioctl = false, skip_inq_ioctl = false;
++	sigset_t sigmask;
++
++	switch (filter) {
++	case EVFILT_SIGNAL: {
++		int signo = (int)du._du->du_ident;
++		if (!sigismember(&signals_with_unotes, signo)) {
++			manager_thread = pthread_self();
++			sigaddset(&signals_with_unotes, signo);
++			sigaction(signo, &sa, NULL);
++		}
++		sigemptyset(&sigmask);
++		sigaddset(&sigmask, signo);
++		fd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
++		if (fd < 0) {
++			return NULL;
++		}
++		break;
++	}
++	case EVFILT_WRITE:
++		filter = EVFILT_READ;
++		DISPATCH_FALLTHROUGH;
++	case EVFILT_READ:
++		if (fstat(fd, &sb) < 0) {
++			return NULL;
++		}
++		if (S_ISREG(sb.st_mode)) {
++			// make a dummy fd that is both readable & writeable
++			fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
++			if (fd < 0) {
++				return NULL;
++			}
++			// Linux doesn't support output queue size ioctls for regular files
++			skip_outq_ioctl = true;
++		} else if (S_ISSOCK(sb.st_mode)) {
++			socklen_t vlen = sizeof(int);
++			int v;
++			// Linux doesn't support saying how many clients are ready to be
++			// accept()ed for sockets
++			if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &vlen) == 0) {
++				skip_inq_ioctl = (bool)v;
++			}
++		}
++		break;
++
++	default:
++		DISPATCH_INTERNAL_CRASH(0, "Unexpected filter");
++	}
++
++	dmn = _dispatch_calloc(1, sizeof(struct dispatch_muxnote_s));
++	LIST_INIT(&dmn->dmn_readers_head);
++	LIST_INIT(&dmn->dmn_writers_head);
++	dmn->dmn_fd = fd;
++	dmn->dmn_ident = du._du->du_ident;
++	dmn->dmn_filter = filter;
++	dmn->dmn_events = events;
++	dmn->dmn_skip_outq_ioctl = skip_outq_ioctl;
++	dmn->dmn_skip_inq_ioctl = skip_inq_ioctl;
++	return dmn;
++}
++
++#pragma mark dispatch_unote_t
++
++static int
++_dispatch_epoll_update(dispatch_muxnote_t dmn, uint32_t events, int op)
++{
++	dispatch_once_f(&epoll_init_pred, NULL, _dispatch_epoll_init);
++	struct epoll_event ev = {
++		.events = events,
++		.data = { .ptr = dmn },
++	};
++	return epoll_ctl(_dispatch_epfd, op, dmn->dmn_fd, &ev);
++}
++
++DISPATCH_ALWAYS_INLINE
++static inline uint32_t
++_dispatch_unote_required_events(dispatch_unote_t du)
++{
++	uint32_t events = EPOLLFREE;
++
++	switch (du._du->du_filter) {
++	case DISPATCH_EVFILT_CUSTOM_ADD:
++	case DISPATCH_EVFILT_CUSTOM_OR:
++	case DISPATCH_EVFILT_CUSTOM_REPLACE:
++		return 0;
++	case EVFILT_WRITE:
++		events |= EPOLLOUT;
++		break;
++	default:
++		events |= EPOLLIN;
++		break;
++	}
++
++	if (dux_type(du._du)->dst_flags & EV_DISPATCH) {
++		events |= EPOLLONESHOT;
++	}
++
++	return events;
++}
++
++bool
++_dispatch_unote_register_muxed(dispatch_unote_t du)
++{
++	struct dispatch_muxnote_bucket_s *dmb;
++	dispatch_muxnote_t dmn;
++	uint32_t events;
++
++	events = _dispatch_unote_required_events(du);
++
++	dmb = _dispatch_unote_muxnote_bucket(du);
++	dmn = _dispatch_unote_muxnote_find(dmb, du);
++	if (dmn) {
++		if (events & ~_dispatch_muxnote_armed_events(dmn)) {
++			events |= _dispatch_muxnote_armed_events(dmn);
++			if (_dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD) < 0) {
++				dmn = NULL;
++			} else {
++				dmn->dmn_events |= events;
++				dmn->dmn_disarmed_events &= ~events;
++			}
++		}
++	} else {
++		dmn = _dispatch_muxnote_create(du, events);
++		if (dmn) {
++			if (_dispatch_epoll_update(dmn, events, EPOLL_CTL_ADD) < 0) {
++				_dispatch_muxnote_dispose(dmn);
++				dmn = NULL;
++			} else {
++				LIST_INSERT_HEAD(dmb, dmn, dmn_list);
++			}
++		}
++	}
++
++	if (dmn) {
++		dispatch_unote_linkage_t dul = _dispatch_unote_get_linkage(du);
++		if (events & EPOLLOUT) {
++			LIST_INSERT_HEAD(&dmn->dmn_writers_head, dul, du_link);
++		} else {
++			LIST_INSERT_HEAD(&dmn->dmn_readers_head, dul, du_link);
++		}
++		dul->du_muxnote = dmn;
++		_dispatch_unote_state_set(du, DISPATCH_WLH_ANON, DU_STATE_ARMED);
++	}
++	return dmn != NULL;
++}
++
++void
++_dispatch_unote_resume_muxed(dispatch_unote_t du)
++{
++	dispatch_muxnote_t dmn = _dispatch_unote_get_linkage(du)->du_muxnote;
++	dispatch_assert(_dispatch_unote_registered(du));
++	uint32_t events = _dispatch_unote_required_events(du);
++
++	if (events & dmn->dmn_disarmed_events) {
++		dmn->dmn_disarmed_events &= ~events;
++		events = _dispatch_muxnote_armed_events(dmn);
++		_dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD);
++	}
++}
++
++bool
++_dispatch_unote_unregister_muxed(dispatch_unote_t du)
++{
++	dispatch_unote_linkage_t dul = _dispatch_unote_get_linkage(du);
++	dispatch_muxnote_t dmn = dul->du_muxnote;
++	uint32_t events = dmn->dmn_events;
++
++	LIST_REMOVE(dul, du_link);
++	_LIST_TRASH_ENTRY(dul, du_link);
++	dul->du_muxnote = NULL;
++
++	if (LIST_EMPTY(&dmn->dmn_readers_head)) {
++		events &= (uint32_t)~EPOLLIN;
++		if (dmn->dmn_disarmed_events & EPOLLIN) {
++			dmn->dmn_disarmed_events &= (uint16_t)~EPOLLIN;
++			dmn->dmn_events &= (uint32_t)~EPOLLIN;
++		}
++	}
++	if (LIST_EMPTY(&dmn->dmn_writers_head)) {
++		events &= (uint32_t)~EPOLLOUT;
++		if (dmn->dmn_disarmed_events & EPOLLOUT) {
++			dmn->dmn_disarmed_events &= (uint16_t)~EPOLLOUT;
++			dmn->dmn_events &= (uint32_t)~EPOLLOUT;
++		}
++	}
++
++	if (events & (EPOLLIN | EPOLLOUT)) {
++		if (events != _dispatch_muxnote_armed_events(dmn)) {
++			dmn->dmn_events = events;
++			events = _dispatch_muxnote_armed_events(dmn);
++			_dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD);
++		}
++	} else {
++		epoll_ctl(_dispatch_epfd, EPOLL_CTL_DEL, dmn->dmn_fd, NULL);
++		LIST_REMOVE(dmn, dmn_list);
++		_dispatch_muxnote_dispose(dmn);
++	}
++	_dispatch_unote_state_set(du, DU_STATE_UNREGISTERED);
++	return true;
++}
++
++#pragma mark timers
++
++static void
++_dispatch_event_merge_timer(dispatch_clock_t clock)
++{
++	dispatch_timer_heap_t dth = _dispatch_timers_heap;
++	uint32_t tidx = DISPATCH_TIMER_INDEX(clock, 0);
++
++	_dispatch_epoll_timeout[clock].det_armed = false;
++
++	_dispatch_timers_heap_dirty(dth, tidx);
++	dth[tidx].dth_needs_program = true;
++	dth[tidx].dth_armed = false;
++}
++
++static void
++_dispatch_timeout_program(uint32_t tidx, uint64_t target,
++		DISPATCH_UNUSED uint64_t leeway)
++{
++	dispatch_clock_t clock = DISPATCH_TIMER_CLOCK(tidx);
++	dispatch_epoll_timeout_t timer = &_dispatch_epoll_timeout[clock];
++	struct epoll_event ev = {
++		.events = EPOLLONESHOT | EPOLLIN,
++
++	};
++	int op;
++
++	if (target >= INT64_MAX && !timer->det_registered) {
++		return;
++	}
++	ev.data.u32 = timer->det_ident;
++
++	if (unlikely(timer->det_fd < 0)) {
++		clockid_t clockid;
++		int fd;
++		switch (DISPATCH_TIMER_CLOCK(tidx)) {
++		case DISPATCH_CLOCK_UPTIME:
++			clockid = CLOCK_MONOTONIC;
++			break;
++		case DISPATCH_CLOCK_MONOTONIC:
++			clockid = CLOCK_BOOTTIME;
++			break;
++		case DISPATCH_CLOCK_WALL:
++			clockid = CLOCK_REALTIME;
++			break;
++		}
++		fd = timerfd_create(clockid, TFD_NONBLOCK | TFD_CLOEXEC);
++		if (!dispatch_assume(fd >= 0)) {
++			return;
++		}
++		timer->det_fd = fd;
++	}
++
++	if (target < INT64_MAX) {
++		struct itimerspec its = { .it_value = {
++			.tv_sec  = (time_t)(target / NSEC_PER_SEC),
++			.tv_nsec = target % NSEC_PER_SEC,
++		} };
++		dispatch_assume_zero(timerfd_settime(timer->det_fd, TFD_TIMER_ABSTIME,
++				&its, NULL));
++		if (!timer->det_registered) {
++			op = EPOLL_CTL_ADD;
++		} else if (!timer->det_armed) {
++			op = EPOLL_CTL_MOD;
++		} else {
++			return;
++		}
++	} else {
++		op = EPOLL_CTL_DEL;
++	}
++	dispatch_assume_zero(epoll_ctl(_dispatch_epfd, op, timer->det_fd, &ev));
++	timer->det_armed = timer->det_registered = (op != EPOLL_CTL_DEL);;
++}
++
++void
++_dispatch_event_loop_timer_arm(dispatch_timer_heap_t dth DISPATCH_UNUSED,
++		uint32_t tidx, dispatch_timer_delay_s range,
++		dispatch_clock_now_cache_t nows)
++{
++	dispatch_clock_t clock = DISPATCH_TIMER_CLOCK(tidx);
++	uint64_t target = range.delay + _dispatch_time_now_cached(clock, nows);
++	_dispatch_timeout_program(tidx, target, range.leeway);
++}
++
++void
++_dispatch_event_loop_timer_delete(dispatch_timer_heap_t dth DISPATCH_UNUSED,
++		uint32_t tidx)
++{
++	_dispatch_timeout_program(tidx, UINT64_MAX, UINT64_MAX);
++}
++
++#pragma mark dispatch_loop
++
++void
++_dispatch_event_loop_atfork_child(void)
++{
++}
++
++static void
++_dispatch_epoll_init(void *context DISPATCH_UNUSED)
++{
++	_dispatch_fork_becomes_unsafe();
++
++	_dispatch_epfd = epoll_create1(EPOLL_CLOEXEC);
++	if (_dispatch_epfd < 0) {
++		DISPATCH_INTERNAL_CRASH(errno, "epoll_create1() failed");
++	}
++
++	_dispatch_eventfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++	if (_dispatch_eventfd < 0) {
++		DISPATCH_INTERNAL_CRASH(errno, "epoll_eventfd() failed");
++	}
++
++	struct epoll_event ev = {
++		.events = EPOLLIN | EPOLLFREE,
++		.data = { .u32 = DISPATCH_EPOLL_EVENTFD, },
++	};
++	int op = EPOLL_CTL_ADD;
++	if (epoll_ctl(_dispatch_epfd, op, _dispatch_eventfd, &ev) < 0) {
++		DISPATCH_INTERNAL_CRASH(errno, "epoll_ctl() failed");
++	}
++
++#if DISPATCH_USE_MGR_THREAD
++	_dispatch_trace_item_push(_dispatch_mgr_q.do_targetq, &_dispatch_mgr_q);
++	dx_push(_dispatch_mgr_q.do_targetq, &_dispatch_mgr_q, 0);
++#endif
++}
++
++void
++_dispatch_event_loop_poke(dispatch_wlh_t wlh DISPATCH_UNUSED,
++		uint64_t dq_state DISPATCH_UNUSED, uint32_t flags DISPATCH_UNUSED)
++{
++	dispatch_once_f(&epoll_init_pred, NULL, _dispatch_epoll_init);
++	dispatch_assume_zero(eventfd_write(_dispatch_eventfd, 1));
++}
++
++static void
++_dispatch_event_merge_signal(dispatch_muxnote_t dmn)
++{
++	dispatch_unote_linkage_t dul, dul_next;
++	struct signalfd_siginfo si;
++	ssize_t rc;
++
++	// Linux has the weirdest semantics around signals: if it finds a thread
++	// that has not masked a process wide-signal, it may deliver it to this
++	// thread, meaning that the signalfd may have been made readable, but the
++	// signal consumed through the legacy delivery mechanism.
++	//
++	// Because of this we can get a misfire of the signalfd yielding EAGAIN the
++	// first time around. The _dispatch_muxnote_signal_block_and_raise() hack
++	// will kick in, the thread with the wrong mask will be fixed up, and the
++	// signal delivered to us again properly.
++	if ((rc = read(dmn->dmn_fd, &si, sizeof(si))) == sizeof(si)) {
++		LIST_FOREACH_SAFE(dul, &dmn->dmn_readers_head, du_link, dul_next) {
++			dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
++			// consumed by dux_merge_evt()
++			_dispatch_retain_unote_owner(du);
++			dispatch_assert(!dux_needs_rearm(du._du));
++			os_atomic_store2o(du._dr, ds_pending_data, 1, relaxed);
++			dux_merge_evt(du._du, EV_ADD|EV_ENABLE|EV_CLEAR, 1, 0);
++		}
++	} else {
++		dispatch_assume(rc == -1 && errno == EAGAIN);
++	}
++}
++
++static uintptr_t
++_dispatch_get_buffer_size(dispatch_muxnote_t dmn, bool writer)
++{
++	int n;
++
++	if (writer ? dmn->dmn_skip_outq_ioctl : dmn->dmn_skip_inq_ioctl) {
++		return 1;
++	}
++
++	if (ioctl((int)dmn->dmn_ident, writer ? SIOCOUTQ : SIOCINQ, &n) != 0) {
++		switch (errno) {
++		case EINVAL:
++		case ENOTTY:
++			// this file descriptor actually doesn't support the buffer
++			// size ioctl, remember that for next time to avoid the syscall.
++			break;
++		default:
++			dispatch_assume_zero(errno);
++			break;
++		}
++		if (writer) {
++			dmn->dmn_skip_outq_ioctl = true;
++		} else {
++			dmn->dmn_skip_inq_ioctl = true;
++		}
++		return 1;
++	}
++	return (uintptr_t)n;
++}
++
++static void
++_dispatch_event_merge_hangup(dispatch_unote_t du)
++{
++	// consumed by dux_merge_evt()
++	_dispatch_retain_unote_owner(du);
++	dispatch_unote_state_t du_state = _dispatch_unote_state(du);
++	du_state |= DU_STATE_NEEDS_DELETE;
++	du_state &= ~DU_STATE_ARMED;
++	_dispatch_unote_state_set(du, du_state);
++	uintptr_t data = 0;  // EOF
++	os_atomic_store2o(du._dr, ds_pending_data, ~data, relaxed);
++	dux_merge_evt(du._du, EV_DELETE|EV_DISPATCH, data, 0);
++}
++
++static void
++_dispatch_event_merge_fd(dispatch_muxnote_t dmn, uint32_t events)
++{
++	dispatch_unote_linkage_t dul, dul_next;
++	uintptr_t data;
++
++	dmn->dmn_disarmed_events |= (events & (EPOLLIN | EPOLLOUT));
++
++	if (events & EPOLLIN) {
++		data = _dispatch_get_buffer_size(dmn, false);
++		LIST_FOREACH_SAFE(dul, &dmn->dmn_readers_head, du_link, dul_next) {
++			dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
++			// consumed by dux_merge_evt()
++			_dispatch_retain_unote_owner(du);
++			dispatch_assert(dux_needs_rearm(du._du));
++			_dispatch_unote_state_clear_bit(du, DU_STATE_ARMED);
++			os_atomic_store2o(du._dr, ds_pending_data, ~data, relaxed);
++			dux_merge_evt(du._du, EV_ADD|EV_ENABLE|EV_DISPATCH, data, 0);
++		}
++	}
++
++	if (events & EPOLLOUT) {
++		data = _dispatch_get_buffer_size(dmn, true);
++		LIST_FOREACH_SAFE(dul, &dmn->dmn_writers_head, du_link, dul_next) {
++			dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
++			// consumed by dux_merge_evt()
++			_dispatch_retain_unote_owner(du);
++			dispatch_assert(dux_needs_rearm(du._du));
++			_dispatch_unote_state_clear_bit(du, DU_STATE_ARMED);
++			os_atomic_store2o(du._dr, ds_pending_data, ~data, relaxed);
++			dux_merge_evt(du._du, EV_ADD|EV_ENABLE|EV_DISPATCH, data, 0);
++		}
++	}
++
++	// SR-9033: EPOLLHUP is an unmaskable event which we must respond to
++	if (events & EPOLLHUP) {
++		LIST_FOREACH_SAFE(dul, &dmn->dmn_readers_head, du_link, dul_next) {
++			dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
++			_dispatch_event_merge_hangup(du);
++		}
++		LIST_FOREACH_SAFE(dul, &dmn->dmn_writers_head, du_link, dul_next) {
++			dispatch_unote_t du = _dispatch_unote_linkage_get_unote(dul);
++			_dispatch_event_merge_hangup(du);
++		}
++		epoll_ctl(_dispatch_epfd, EPOLL_CTL_DEL, dmn->dmn_fd, NULL);
++		return;
++	}
++
++	events = _dispatch_muxnote_armed_events(dmn);
++	if (events) _dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD);
++}
++
++DISPATCH_NOINLINE
++void
++_dispatch_event_loop_drain(uint32_t flags)
++{
++	struct epoll_event ev[DISPATCH_EPOLL_MAX_EVENT_COUNT];
++	int i, r;
++	int timeout = (flags & KEVENT_FLAG_IMMEDIATE) ? 0 : -1;
++
++retry:
++	r = epoll_wait(_dispatch_epfd, ev, countof(ev), timeout);
++	if (unlikely(r == -1)) {
++		int err = errno;
++		switch (err) {
++		case EINTR:
++			goto retry;
++		case EBADF:
++			DISPATCH_CLIENT_CRASH(err, "Do not close random Unix descriptors");
++			break;
++		default:
++			(void)dispatch_assume_zero(err);
++			break;
++		}
++		return;
++	}
++
++	for (i = 0; i < r; i++) {
++		dispatch_muxnote_t dmn;
++		eventfd_t value;
++
++		if (ev[i].events & EPOLLFREE) {
++			DISPATCH_CLIENT_CRASH(0, "Do not close random Unix descriptors");
++		}
++
++		switch (ev[i].data.u32) {
++		case DISPATCH_EPOLL_EVENTFD:
++			dispatch_assume_zero(eventfd_read(_dispatch_eventfd, &value));
++			break;
++
++		case DISPATCH_EPOLL_CLOCK_WALL:
++			_dispatch_event_merge_timer(DISPATCH_CLOCK_WALL);
++			break;
++
++		case DISPATCH_EPOLL_CLOCK_UPTIME:
++			_dispatch_event_merge_timer(DISPATCH_CLOCK_UPTIME);
++			break;
++
++		case DISPATCH_EPOLL_CLOCK_MONOTONIC:
++			_dispatch_event_merge_timer(DISPATCH_CLOCK_MONOTONIC);
++			break;
++
++		default:
++			dmn = ev[i].data.ptr;
++			switch (dmn->dmn_filter) {
++			case EVFILT_SIGNAL:
++				_dispatch_event_merge_signal(dmn);
++				break;
++
++			case EVFILT_READ:
++				_dispatch_event_merge_fd(dmn, ev[i].events);
++				break;
++			}
++		}
++	}
++}
++
++void
++_dispatch_event_loop_cancel_waiter(dispatch_sync_context_t dsc)
++{
++	(void)dsc;
++}
++
++void
++_dispatch_event_loop_wake_owner(dispatch_sync_context_t dsc,
++		dispatch_wlh_t wlh, uint64_t old_state, uint64_t new_state)
++{
++	(void)dsc; (void)wlh; (void)old_state; (void)new_state;
++}
++
++void
++_dispatch_event_loop_wait_for_ownership(dispatch_sync_context_t dsc)
++{
++	if (dsc->dsc_release_storage) {
++		_dispatch_queue_release_storage(dsc->dc_data);
++	}
++}
++
++void
++_dispatch_event_loop_end_ownership(dispatch_wlh_t wlh, uint64_t old_state,
++		uint64_t new_state, uint32_t flags)
++{
++	(void)wlh; (void)old_state; (void)new_state; (void)flags;
++}
++
++#if DISPATCH_WLH_DEBUG
++void
++_dispatch_event_loop_assert_not_owned(dispatch_wlh_t wlh)
++{
++	(void)wlh;
++}
++#endif
++
++void
++_dispatch_event_loop_leave_immediate(uint64_t dq_state)
++{
++	(void)dq_state;
++}
++
++#endif // DISPATCH_EVENT_BACKEND_EPOLL
+-- 
+2.56.1
+
+
+From 93c82afc1f7bae40579692c440248dcd827de9c1 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Tue, 8 Dec 2026 21:29:28 +0900
+Subject: [PATCH 2/6] Add poll backend for Haiku libdispatch event
+
+---
+ src/CMakeLists.txt       | 1 +
+ src/event/event_config.h | 8 ++++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 846fb39..1ed2390 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -42,6 +42,7 @@ add_library(dispatch
+   event/event_epoll.c
+   event/event_internal.h
+   event/event_kevent.c
++  event/event_poll.c
+   event/event_windows.c
+   firehose/firehose_internal.h
+   shims/android_stubs.h
+diff --git a/src/event/event_config.h b/src/event/event_config.h
+index 4f4b6e5..655a8f3 100644
+--- a/src/event/event_config.h
++++ b/src/event/event_config.h
+@@ -25,15 +25,23 @@
+ #	include <sys/eventfd.h>
+ #	define DISPATCH_EVENT_BACKEND_EPOLL 1
+ #	define DISPATCH_EVENT_BACKEND_KEVENT 0
++#	define DISPATCH_EVENT_BACKEND_POLL 0
++#	define DISPATCH_EVENT_BACKEND_WINDOWS 0
++#elif defined(__HAIKU__)
++#	define DISPATCH_EVENT_BACKEND_EPOLL 0
++#	define DISPATCH_EVENT_BACKEND_KEVENT 0
++#	define DISPATCH_EVENT_BACKEND_POLL 1
+ #	define DISPATCH_EVENT_BACKEND_WINDOWS 0
+ #elif __has_include(<sys/event.h>)
+ #	include <sys/event.h>
+ #	define DISPATCH_EVENT_BACKEND_EPOLL 0
+ #	define DISPATCH_EVENT_BACKEND_KEVENT 1
++#	define DISPATCH_EVENT_BACKEND_POLL 0
+ #	define DISPATCH_EVENT_BACKEND_WINDOWS 0
+ #elif defined(_WIN32)
+ #	define DISPATCH_EVENT_BACKEND_EPOLL 0
+ #	define DISPATCH_EVENT_BACKEND_KEVENT 0
++#	define DISPATCH_EVENT_BACKEND_POLL 0
+ #	define DISPATCH_EVENT_BACKEND_WINDOWS 1
+ #else
+ #	error unsupported event loop
+-- 
+2.56.1
+
+
+From d2fb91ca1b53e1629e6c0dc079b6e5f4a0eab22a Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Wed, 9 Dec 2026 03:23:27 +0900
+Subject: [PATCH 3/6] Make event_poll.c compile temporarily by stubbing out
+
+---
+ src/event/event_poll.c | 62 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/src/event/event_poll.c b/src/event/event_poll.c
+index f31d13e..b544572 100644
+--- a/src/event/event_poll.c
++++ b/src/event/event_poll.c
+@@ -20,12 +20,14 @@
+ 
+ 
+ #include "internal.h"
+-#if DISPATCH_EVENT_BACKEND_EPOLL
++#if DISPATCH_EVENT_BACKEND_POLL
++#ifndef __HAIKU__
+ #include <linux/sockios.h>
+ #include <sys/epoll.h>
+ #include <sys/eventfd.h>
+ #include <sys/signalfd.h>
+ #include <sys/timerfd.h>
++#endif
+ 
+ #ifndef EPOLLFREE
+ #define EPOLLFREE 0x4000
+@@ -64,7 +66,9 @@ typedef struct dispatch_epoll_timeout_s {
+ 	bool      det_armed;
+ } *dispatch_epoll_timeout_t;
+ 
++#ifndef __HAIKU__
+ static int _dispatch_epfd, _dispatch_eventfd;
++#endif
+ 
+ static dispatch_once_t epoll_init_pred;
+ static void _dispatch_epoll_init(void *);
+@@ -77,11 +81,13 @@ _dispatch_sources[DSL_HASH_SIZE];
+ 		.det_fd = -1, \
+ 		.det_ident = DISPATCH_EPOLL_CLOCK_##clock, \
+ 	}
++#ifndef __HAIKU__
+ static struct dispatch_epoll_timeout_s _dispatch_epoll_timeout[] = {
+ 	DISPATCH_EPOLL_TIMEOUT_INITIALIZER(WALL),
+ 	DISPATCH_EPOLL_TIMEOUT_INITIALIZER(UPTIME),
+ 	DISPATCH_EPOLL_TIMEOUT_INITIALIZER(MONOTONIC),
+ };
++#endif
+ 
+ #pragma mark dispatch_muxnote_t
+ 
+@@ -118,6 +124,7 @@ _dispatch_muxnote_find(struct dispatch_muxnote_bucket_s *dmb,
+ #define _dispatch_unote_muxnote_find(dmb, du) \
+ 		_dispatch_muxnote_find(dmb, du._du->du_ident, du._du->du_filter)
+ 
++#ifndef __HAIKU__
+ static void
+ _dispatch_muxnote_dispose(dispatch_muxnote_t dmn)
+ {
+@@ -126,6 +133,7 @@ _dispatch_muxnote_dispose(dispatch_muxnote_t dmn)
+ 	}
+ 	free(dmn);
+ }
++#endif
+ 
+ static pthread_t manager_thread;
+ 
+@@ -166,7 +174,9 @@ _dispatch_muxnote_create(dispatch_unote_t du, uint32_t events)
+ 		}
+ 		sigemptyset(&sigmask);
+ 		sigaddset(&sigmask, signo);
++#ifndef __HAIKU__
+ 		fd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
++#endif
+ 		if (fd < 0) {
+ 			return NULL;
+ 		}
+@@ -181,7 +191,9 @@ _dispatch_muxnote_create(dispatch_unote_t du, uint32_t events)
+ 		}
+ 		if (S_ISREG(sb.st_mode)) {
+ 			// make a dummy fd that is both readable & writeable
++#ifndef __HAIKU__
+ 			fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
++#endif
+ 			if (fd < 0) {
+ 				return NULL;
+ 			}
+@@ -216,21 +228,30 @@ _dispatch_muxnote_create(dispatch_unote_t du, uint32_t events)
+ 
+ #pragma mark dispatch_unote_t
+ 
++#ifndef __HAIKU__
+ static int
+ _dispatch_epoll_update(dispatch_muxnote_t dmn, uint32_t events, int op)
+ {
++	(void)dmn; (void)events; (void)op;
+ 	dispatch_once_f(&epoll_init_pred, NULL, _dispatch_epoll_init);
++#ifndef __HAIKU__
+ 	struct epoll_event ev = {
+ 		.events = events,
+ 		.data = { .ptr = dmn },
+ 	};
+ 	return epoll_ctl(_dispatch_epfd, op, dmn->dmn_fd, &ev);
++#endif
++	return 0;
+ }
++#endif
+ 
+ DISPATCH_ALWAYS_INLINE
+ static inline uint32_t
+ _dispatch_unote_required_events(dispatch_unote_t du)
+ {
++	(void)du;
++	uint32_t events = 0;
++#ifndef __HAIKU__
+ 	uint32_t events = EPOLLFREE;
+ 
+ 	switch (du._du->du_filter) {
+@@ -249,6 +270,7 @@ _dispatch_unote_required_events(dispatch_unote_t du)
+ 	if (dux_type(du._du)->dst_flags & EV_DISPATCH) {
+ 		events |= EPOLLONESHOT;
+ 	}
++#endif
+ 
+ 	return events;
+ }
+@@ -267,32 +289,38 @@ _dispatch_unote_register_muxed(dispatch_unote_t du)
+ 	if (dmn) {
+ 		if (events & ~_dispatch_muxnote_armed_events(dmn)) {
+ 			events |= _dispatch_muxnote_armed_events(dmn);
++#ifndef __HAIKU__
+ 			if (_dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD) < 0) {
+ 				dmn = NULL;
+ 			} else {
+ 				dmn->dmn_events |= events;
+ 				dmn->dmn_disarmed_events &= ~events;
+ 			}
++#endif
+ 		}
+ 	} else {
+ 		dmn = _dispatch_muxnote_create(du, events);
+ 		if (dmn) {
++#ifndef __HAIKU__
+ 			if (_dispatch_epoll_update(dmn, events, EPOLL_CTL_ADD) < 0) {
+ 				_dispatch_muxnote_dispose(dmn);
+ 				dmn = NULL;
+ 			} else {
+ 				LIST_INSERT_HEAD(dmb, dmn, dmn_list);
+ 			}
++#endif
+ 		}
+ 	}
+ 
+ 	if (dmn) {
+ 		dispatch_unote_linkage_t dul = _dispatch_unote_get_linkage(du);
++#ifndef __HAIKU__
+ 		if (events & EPOLLOUT) {
+ 			LIST_INSERT_HEAD(&dmn->dmn_writers_head, dul, du_link);
+ 		} else {
+ 			LIST_INSERT_HEAD(&dmn->dmn_readers_head, dul, du_link);
+ 		}
++#endif
+ 		dul->du_muxnote = dmn;
+ 		_dispatch_unote_state_set(du, DISPATCH_WLH_ANON, DU_STATE_ARMED);
+ 	}
+@@ -309,7 +337,9 @@ _dispatch_unote_resume_muxed(dispatch_unote_t du)
+ 	if (events & dmn->dmn_disarmed_events) {
+ 		dmn->dmn_disarmed_events &= ~events;
+ 		events = _dispatch_muxnote_armed_events(dmn);
++#ifndef __HAIKU__
+ 		_dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD);
++#endif
+ 	}
+ }
+ 
+@@ -317,13 +347,16 @@ bool
+ _dispatch_unote_unregister_muxed(dispatch_unote_t du)
+ {
+ 	dispatch_unote_linkage_t dul = _dispatch_unote_get_linkage(du);
++#ifndef __HAIKU__
+ 	dispatch_muxnote_t dmn = dul->du_muxnote;
+ 	uint32_t events = dmn->dmn_events;
++#endif
+ 
+ 	LIST_REMOVE(dul, du_link);
+ 	_LIST_TRASH_ENTRY(dul, du_link);
+ 	dul->du_muxnote = NULL;
+ 
++#ifndef __HAIKU__
+ 	if (LIST_EMPTY(&dmn->dmn_readers_head)) {
+ 		events &= (uint32_t)~EPOLLIN;
+ 		if (dmn->dmn_disarmed_events & EPOLLIN) {
+@@ -350,12 +383,14 @@ _dispatch_unote_unregister_muxed(dispatch_unote_t du)
+ 		LIST_REMOVE(dmn, dmn_list);
+ 		_dispatch_muxnote_dispose(dmn);
+ 	}
++#endif
+ 	_dispatch_unote_state_set(du, DU_STATE_UNREGISTERED);
+ 	return true;
+ }
+ 
+ #pragma mark timers
+ 
++#ifndef __HAIKU__
+ static void
+ _dispatch_event_merge_timer(dispatch_clock_t clock)
+ {
+@@ -368,11 +403,14 @@ _dispatch_event_merge_timer(dispatch_clock_t clock)
+ 	dth[tidx].dth_needs_program = true;
+ 	dth[tidx].dth_armed = false;
+ }
++#endif
+ 
+ static void
+ _dispatch_timeout_program(uint32_t tidx, uint64_t target,
+ 		DISPATCH_UNUSED uint64_t leeway)
+ {
++	(void)tidx; (void)target;
++#ifndef __HAIKU__
+ 	dispatch_clock_t clock = DISPATCH_TIMER_CLOCK(tidx);
+ 	dispatch_epoll_timeout_t timer = &_dispatch_epoll_timeout[clock];
+ 	struct epoll_event ev = {
+@@ -426,6 +464,7 @@ _dispatch_timeout_program(uint32_t tidx, uint64_t target,
+ 	}
+ 	dispatch_assume_zero(epoll_ctl(_dispatch_epfd, op, timer->det_fd, &ev));
+ 	timer->det_armed = timer->det_registered = (op != EPOLL_CTL_DEL);;
++#endif
+ }
+ 
+ void
+@@ -457,6 +496,7 @@ _dispatch_epoll_init(void *context DISPATCH_UNUSED)
+ {
+ 	_dispatch_fork_becomes_unsafe();
+ 
++#ifndef __HAIKU__
+ 	_dispatch_epfd = epoll_create1(EPOLL_CLOEXEC);
+ 	if (_dispatch_epfd < 0) {
+ 		DISPATCH_INTERNAL_CRASH(errno, "epoll_create1() failed");
+@@ -475,6 +515,7 @@ _dispatch_epoll_init(void *context DISPATCH_UNUSED)
+ 	if (epoll_ctl(_dispatch_epfd, op, _dispatch_eventfd, &ev) < 0) {
+ 		DISPATCH_INTERNAL_CRASH(errno, "epoll_ctl() failed");
+ 	}
++#endif
+ 
+ #if DISPATCH_USE_MGR_THREAD
+ 	_dispatch_trace_item_push(_dispatch_mgr_q.do_targetq, &_dispatch_mgr_q);
+@@ -487,12 +528,17 @@ _dispatch_event_loop_poke(dispatch_wlh_t wlh DISPATCH_UNUSED,
+ 		uint64_t dq_state DISPATCH_UNUSED, uint32_t flags DISPATCH_UNUSED)
+ {
+ 	dispatch_once_f(&epoll_init_pred, NULL, _dispatch_epoll_init);
++#ifndef __HAIKU__
+ 	dispatch_assume_zero(eventfd_write(_dispatch_eventfd, 1));
++#endif
+ }
+ 
++#ifndef __HAIKU__
+ static void
+ _dispatch_event_merge_signal(dispatch_muxnote_t dmn)
+ {
++	(void)dmn;
++#ifndef __HAIKU__
+ 	dispatch_unote_linkage_t dul, dul_next;
+ 	struct signalfd_siginfo si;
+ 	ssize_t rc;
+@@ -518,11 +564,15 @@ _dispatch_event_merge_signal(dispatch_muxnote_t dmn)
+ 	} else {
+ 		dispatch_assume(rc == -1 && errno == EAGAIN);
+ 	}
++#endif
+ }
+ 
+ static uintptr_t
+ _dispatch_get_buffer_size(dispatch_muxnote_t dmn, bool writer)
+ {
++	(void)dmn; (void)writer;
++	int n = 0;
++#ifndef __HAIKU__
+ 	int n;
+ 
+ 	if (writer ? dmn->dmn_skip_outq_ioctl : dmn->dmn_skip_inq_ioctl) {
+@@ -547,6 +597,7 @@ _dispatch_get_buffer_size(dispatch_muxnote_t dmn, bool writer)
+ 		}
+ 		return 1;
+ 	}
++#endif
+ 	return (uintptr_t)n;
+ }
+ 
+@@ -567,6 +618,8 @@ _dispatch_event_merge_hangup(dispatch_unote_t du)
+ static void
+ _dispatch_event_merge_fd(dispatch_muxnote_t dmn, uint32_t events)
+ {
++	(void)dmn; (void)events;
++#ifndef __HAIKU__
+ 	dispatch_unote_linkage_t dul, dul_next;
+ 	uintptr_t data;
+ 
+@@ -614,12 +667,16 @@ _dispatch_event_merge_fd(dispatch_muxnote_t dmn, uint32_t events)
+ 
+ 	events = _dispatch_muxnote_armed_events(dmn);
+ 	if (events) _dispatch_epoll_update(dmn, events, EPOLL_CTL_MOD);
++#endif
+ }
++#endif
+ 
+ DISPATCH_NOINLINE
+ void
+ _dispatch_event_loop_drain(uint32_t flags)
+ {
++	(void)flags;
++#ifndef __HAIKU__
+ 	struct epoll_event ev[DISPATCH_EPOLL_MAX_EVENT_COUNT];
+ 	int i, r;
+ 	int timeout = (flags & KEVENT_FLAG_IMMEDIATE) ? 0 : -1;
+@@ -679,6 +736,7 @@ retry:
+ 			}
+ 		}
+ 	}
++#endif
+ }
+ 
+ void
+@@ -723,4 +781,4 @@ _dispatch_event_loop_leave_immediate(uint64_t dq_state)
+ 	(void)dq_state;
+ }
+ 
+-#endif // DISPATCH_EVENT_BACKEND_EPOLL
++#endif // DISPATCH_EVENT_BACKEND_POLL
+-- 
+2.56.1
+
+
+From 51c78e1cba43213c735828e6caedf6c02a3c7917 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Fri, 11 Dec 2026 03:08:22 +0900
+Subject: [PATCH 4/6] Port _dispatch_wait_on_address with snooze() poll loop
+
+---
+ src/shims/lock.c | 38 +++++++++++++++++++++++++++++++++++++-
+ src/shims/lock.h | 19 +++++++++++++++++++
+ 2 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/src/shims/lock.c b/src/shims/lock.c
+index 88fb8f8..1f30764 100644
+--- a/src/shims/lock.c
++++ b/src/shims/lock.c
+@@ -56,6 +56,22 @@ _dispatch_thread_switch(dispatch_lock value, dispatch_lock_options_t flags,
+ #endif
+ #endif
+ 
++#if defined(__HAIKU__)
++#include <OS.h>
++#if !HAVE_UL_UNFAIR_LOCK
++DISPATCH_ALWAYS_INLINE
++static inline void
++_dispatch_thread_switch(dispatch_lock value, dispatch_lock_options_t flags,
++		uint32_t timeout)
++{
++	(void)value;
++	(void)flags;
++	(void)timeout;
++	snooze(100);
++}
++#endif
++#endif
++
+ #pragma mark - semaphores
+ 
+ #if USE_MACH_SEM
+@@ -508,6 +524,26 @@ _dispatch_wait_on_address(uint32_t volatile *_address, uint32_t value,
+ 		return _dispatch_futex_wait(address, value, &ts, FUTEX_PRIVATE_FLAG);
+ 	}
+ 	return _dispatch_futex_wait(address, value, NULL, FUTEX_PRIVATE_FLAG);
++#elif defined(__HAIKU__)
++	(void)flags;
++	const bigtime_t step_usecs = 100;
++	uint64_t loops = (nsecs == DISPATCH_TIME_FOREVER)
++		? UINT64_MAX
++		: (nsecs / NSEC_PER_USEC) / (uint64_t)step_usecs;
++
++	for (;;) {
++		if (os_atomic_load(address, acquire) != value) {
++			return 0;
++		}
++		if (nsecs != DISPATCH_TIME_FOREVER) {
++			if (loops == 0) {
++				return ETIMEDOUT;
++			}
++			--loops;
++		}
++		snooze(step_usecs);
++	}
++	return ETIMEDOUT;
+ #elif defined(_WIN32)
+ 	// Round up to the nearest ms as `WaitOnAddress` takes a timeout in ms.
+ 	// Integral division will truncate, so make sure that we do the roundup.
+@@ -689,7 +725,7 @@ _dispatch_once_wait(dispatch_once_gate_t dgo)
+ 		_dispatch_futex_wait(lock, (dispatch_lock)new_v, NULL,
+ 				FUTEX_PRIVATE_FLAG);
+ #else
+-		_dispatch_thread_switch(new_v, 0, timeout++);
++		_dispatch_thread_switch((dispatch_lock)new_v, 0, timeout++);
+ #endif
+ 		(void)timeout;
+ 	}
+diff --git a/src/shims/lock.h b/src/shims/lock.h
+index 6bf825a..a31a291 100644
+--- a/src/shims/lock.h
++++ b/src/shims/lock.h
+@@ -100,6 +100,25 @@ _dispatch_lock_owner(dispatch_lock lock_value)
+ 	return lock_value & DLOCK_OWNER_MASK;
+ }
+ 
++#elif defined(__HAIKU__)
++
++typedef uint32_t dispatch_tid;
++typedef uint32_t dispatch_lock;
++
++#define DLOCK_OWNER_NULL		((dispatch_tid)0)
++#define DLOCK_OWNER_MASK		((dispatch_lock)0xfffffffc)
++#define DLOCK_WAITERS_BIT		((dispatch_lock)0x00000001)
++#define DLOCK_FAILED_TRYLOCK_BIT	((dispatch_lock)0x00000002)
++
++#define _dispatch_tid_self()		((dispatch_tid)(_dispatch_get_tsd_base()->tid))
++
++DISPATCH_ALWAYS_INLINE
++static inline dispatch_tid
++_dispatch_lock_owner(dispatch_lock lock_value)
++{
++	return lock_value & DLOCK_OWNER_MASK;
++}
++
+ #else
+ #  error define _dispatch_lock encoding scheme for your platform here
+ #endif
+-- 
+2.56.1
+
+
+From e4863d0b0fb85b1cef748e563a44ef19ca2e8da5 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Fri, 11 Dec 2026 03:09:30 +0900
+Subject: [PATCH 5/6] Other trivial changes to port libdispatch to Haiku
+
+---
+ src/init.c              |  4 ++--
+ src/internal.h          |  6 +++++-
+ src/io.c                |  4 ++++
+ src/queue.c             | 10 +++++++++-
+ src/shims/hw_config.h   |  4 ++--
+ src/shims/time.h        |  2 +-
+ src/swift/Source.swift  | 10 +++++-----
+ src/swift/Wrapper.swift |  6 +++---
+ src/transform.c         |  4 ++--
+ 9 files changed, 33 insertions(+), 17 deletions(-)
+
+diff --git a/src/init.c b/src/init.c
+index d54da41..1dff2b3 100644
+--- a/src/init.c
++++ b/src/init.c
+@@ -1048,10 +1048,10 @@ _dispatch_bug_kevent_vanished(dispatch_unote_t du)
+ 	_dispatch_log_fault("LIBDISPATCH_STRICT: _dispatch_bug_kevent_vanished",
+ 			"BUG in libdispatch client: %s, monitored resource vanished before "
+ 			"the source cancel handler was invoked "
+-			"{ %p[%s], ident: %" PRIdPTR " / 0x%" PRIxPTR ", handler: %p }",
++			"{ %p[%s], ident: %" PRIdMAX " / 0x%" PRIxMAX ", handler: %p }",
+ 			dux_type(du._du)->dst_kind, dou._dq,
+ 			dou._dq->dq_label ? dou._dq->dq_label : "<unknown>",
+-			du._du->du_ident, du._du->du_ident, func);
++			(uintmax_t)du._du->du_ident, (uintmax_t)du._du->du_ident, func);
+ }
+ 
+ #endif // RDAR_49023449
+diff --git a/src/internal.h b/src/internal.h
+index 4df1a29..4594e9a 100644
+--- a/src/internal.h
++++ b/src/internal.h
+@@ -269,11 +269,15 @@ upcast(dispatch_object_t dou)
+ #if defined(_WIN32)
+ #include <time.h>
+ #else
++#ifdef __HAIKU__
++#include <sys/queue.h>
++#else
+ #include <sys/mount.h>
++#endif /* __HAIKU__ */
+ #ifdef __ANDROID__
+ #include <linux/sysctl.h>
+ #endif /* __ANDROID__ */
+-#if !defined(__linux__)
++#if !defined(__linux__) && !defined(__HAIKU__)
+ #include <sys/sysctl.h>
+ #include <sys/queue.h>
+ #endif
+diff --git a/src/io.c b/src/io.c
+index 165f82a..1fcf63a 100644
+--- a/src/io.c
++++ b/src/io.c
+@@ -25,6 +25,10 @@
+ #define F_RDADVISE F_RDAHEAD
+ #endif
+ 
++#ifdef __HAIKU__
++#define major(a) (a)
++#endif
++
+ #ifndef DISPATCH_IO_DEBUG
+ #define DISPATCH_IO_DEBUG DISPATCH_DEBUG
+ #endif
+diff --git a/src/queue.c b/src/queue.c
+index 40f059c..83e0a00 100644
+--- a/src/queue.c
++++ b/src/queue.c
+@@ -7293,7 +7293,7 @@ libdispatch_init(void)
+ #if defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+ #include <unistd.h>
+ #endif
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__HAIKU__)
+ #include <sys/syscall.h>
+ #endif
+ 
+@@ -7318,6 +7318,14 @@ _gettid(void)
+ {
+ 	return GetCurrentThreadId();
+ }
++#elif defined(__HAIKU__)
++#include <OS.h>
++DISPATCH_ALWAYS_INLINE
++static inline pid_t
++_gettid(void)
++{
++	return (pid_t)find_thread(NULL);
++}
+ #else
+ #error "SYS_gettid unavailable on this system"
+ #endif /* SYS_gettid */
+diff --git a/src/shims/hw_config.h b/src/shims/hw_config.h
+index 06b8921..a838171 100644
+--- a/src/shims/hw_config.h
++++ b/src/shims/hw_config.h
+@@ -197,12 +197,12 @@ _dispatch_hw_get_config(_dispatch_hw_config_t c)
+ 	}
+ #elif defined(__FreeBSD__)
+ 	(void)c; name = "kern.smp.cpus";
+-#elif defined(__OpenBSD__)
++#elif defined(__OpenBSD__) || defined(__HAIKU__)
+ 	(void)c;
+ #endif
+ 	if (name) {
+ 		size_t valsz = sizeof(val);
+-#if !defined(__OpenBSD__)
++#if !defined(__OpenBSD__) && !defined(__HAIKU__)
+ 		r = sysctlbyname(name, &val, &valsz, NULL, 0);
+ 		(void)dispatch_assume_zero(r);
+ #endif
+diff --git a/src/shims/time.h b/src/shims/time.h
+index 9befd19..0d24502 100644
+--- a/src/shims/time.h
++++ b/src/shims/time.h
+@@ -141,7 +141,7 @@ _dispatch_uptime(void)
+ {
+ #if HAVE_MACH_ABSOLUTE_TIME
+ 	return mach_absolute_time();
+-#elif HAVE_DECL_CLOCK_MONOTONIC && defined(__linux__)
++#elif HAVE_DECL_CLOCK_MONOTONIC && (defined(__linux__) || defined(__HAIKU__))
+ 	struct timespec ts;
+ 	dispatch_assume_zero(clock_gettime(CLOCK_MONOTONIC, &ts));
+ 	return _dispatch_timespec_to_nano(ts);
+diff --git a/src/swift/Source.swift b/src/swift/Source.swift
+index 57677c2..f951b1f 100644
+--- a/src/swift/Source.swift
++++ b/src/swift/Source.swift
+@@ -116,7 +116,7 @@ extension DispatchSource {
+ 	}
+ #endif
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ 	public struct ProcessEvent : OptionSet, RawRepresentable {
+ 		public let rawValue: UInt
+ 		public init(rawValue: UInt) { self.rawValue = rawValue }
+@@ -174,7 +174,7 @@ extension DispatchSource {
+ 	}
+ #endif
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ 	public class func makeProcessSource(identifier: pid_t, eventMask: ProcessEvent, queue: DispatchQueue? = nil) -> DispatchSourceProcess {
+ 		let source = dispatch_source_create(_swift_dispatch_source_type_PROC(), UInt(identifier), eventMask.rawValue, queue?.__wrapped)
+ 		return DispatchSource(source: source) as DispatchSourceProcess
+@@ -224,7 +224,7 @@ extension DispatchSource {
+ 		return DispatchSource(source: source) as DispatchSourceUserDataReplace
+ 	}
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ 	public class func makeFileSystemObjectSource(fileDescriptor: Int32, eventMask: FileSystemEvent, queue: DispatchQueue? = nil) -> DispatchSourceFileSystemObject {
+ 		let source = dispatch_source_create(_swift_dispatch_source_type_VNODE(), UInt(fileDescriptor), eventMask.rawValue, queue?.__wrapped)
+ 		return DispatchSource(source: source) as DispatchSourceFileSystemObject
+@@ -290,7 +290,7 @@ extension DispatchSourceMemoryPressure {
+ }
+ #endif
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ extension DispatchSourceProcess {
+ 	public var handle: pid_t {
+ 		return pid_t(dispatch_source_get_handle(self as! DispatchSource))
+@@ -646,7 +646,7 @@ extension DispatchSourceTimer {
+ 	}
+ }
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ extension DispatchSourceFileSystemObject {
+ 	public var handle: Int32 {
+ 		return Int32(dispatch_source_get_handle((self as! DispatchSource).__wrapped))
+diff --git a/src/swift/Wrapper.swift b/src/swift/Wrapper.swift
+index 999c22d..20c1eb0 100644
+--- a/src/swift/Wrapper.swift
++++ b/src/swift/Wrapper.swift
+@@ -182,7 +182,7 @@ extension DispatchSource : DispatchSourceMachSend,
+ }
+ #endif
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Windows) && !os(Haiku)
+ extension DispatchSource : DispatchSourceProcess,
+ 	DispatchSourceFileSystemObject {
+ }
+@@ -273,7 +273,7 @@ public protocol DispatchSourceMemoryPressure : DispatchSourceProtocol {
+ }
+ #endif
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ public protocol DispatchSourceProcess : DispatchSourceProtocol {
+ 	var handle: pid_t { get }
+ 
+@@ -303,7 +303,7 @@ public protocol DispatchSourceTimer : DispatchSourceProtocol {
+ 	func scheduleRepeating(wallDeadline: DispatchWallTime, interval: Double, leeway: DispatchTimeInterval)
+ }
+ 
+-#if !os(Linux) && !os(Android) && !os(Windows)
++#if !os(Linux) && !os(Android) && !os(Windows) && !os(Haiku)
+ public protocol DispatchSourceFileSystemObject : DispatchSourceProtocol {
+ 	var handle: Int32 { get }
+ 
+diff --git a/src/transform.c b/src/transform.c
+index 6e65567..44836ce 100644
+--- a/src/transform.c
++++ b/src/transform.c
+@@ -22,7 +22,7 @@
+ 
+ #ifdef __APPLE__
+ #include <libkern/OSByteOrder.h>
+-#elif __linux__
++#elif __linux__ || defined(__HAIKU__)
+ #include <endian.h>
+ #define OSLittleEndian __LITTLE_ENDIAN
+ #define OSBigEndian __BIG_ENDIAN
+@@ -35,7 +35,7 @@
+ #define OSBigEndian 4321
+ #endif
+ 
+-#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
++#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__HAIKU__)
+ #define OSSwapLittleToHostInt16 le16toh
+ #define OSSwapBigToHostInt16 be16toh
+ #define OSSwapHostToLittleInt16 htole16
+-- 
+2.56.1
+
+
+From c6baa0e1e5d37cf65928aab7465015a7678dac33 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 26 Dec 2026 14:16:08 +0900
+Subject: [PATCH 6/6] Additional patch for 6.2.4 Haiku port
+
+---
+ dispatch/dispatch.h     | 9 ++++++++-
+ src/shims/getprogname.h | 2 +-
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/dispatch/dispatch.h b/dispatch/dispatch.h
+index ef65e38..67f3fa1 100644
+--- a/dispatch/dispatch.h
++++ b/dispatch/dispatch.h
+@@ -46,7 +46,7 @@
+ #include <time.h>
+ #endif
+ 
+-#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__has_feature)
++#if (defined(__linux__) || defined(__FreeBSD__) || defined(__HAIKU__)) && defined(__has_feature)
+ #if __has_feature(modules)
+ #if !defined(__arm__)
+ #include <stdio.h> // for off_t (to match Glibc.modulemap)
+@@ -61,6 +61,13 @@
+ #define __DISPATCH_INDIRECT__
+ #endif
+ 
++#if defined(__HAIKU__) && defined(__cplusplus)
++#undef  __BEGIN_DECLS
++#define __BEGIN_DECLS extern "C" {
++#undef  __END_DECLS
++#define __END_DECLS   }
++#endif
++
+ #include <os/object.h>
+ #include <dispatch/base.h>
+ #include <dispatch/time.h>
+diff --git a/src/shims/getprogname.h b/src/shims/getprogname.h
+index a768eed..2ffb12e 100644
+--- a/src/shims/getprogname.h
++++ b/src/shims/getprogname.h
+@@ -30,7 +30,7 @@
+ extern const char *__progname;
+ #endif /* __ANDROID */
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) || defined(__HAIKU__)
+ const char *getprogname(void);
+ #else
+ 
+-- 
+2.56.1
+

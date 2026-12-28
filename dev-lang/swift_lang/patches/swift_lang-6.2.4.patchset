@@ -1,0 +1,1551 @@
+From 6a2ea2a7b61d5e1b809eaae70d0431560653f765 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 28 Nov 2026 01:14:09 +0900
+Subject: [PATCH 01/10] swift: Add support patches for Haiku for swift 5.9
+
+Co-authored-by: Calvin Hill <calvin@hakobaito.co.uk>
+---
+ CMakeLists.txt                                |  2 +-
+ cmake/modules/AddPureSwift.cmake              |  4 +-
+ cmake/modules/AddSwift.cmake                  |  2 +-
+ cmake/modules/SwiftUtils.cmake                |  2 +-
+ include/swift/AST/PlatformKinds.def           |  1 +
+ lib/AST/PlatformKind.cpp                      |  3 +
+ lib/Basic/Default/TaskQueue.inc               |  2 +-
+ lib/ClangImporter/ClangImporter.cpp           | 11 +++
+ lib/ClangImporter/ClangIncludePaths.cpp       | 19 +++--
+ lib/DriverTool/swift_dependency_tool_main.cpp |  4 +-
+ lib/IRGen/TBDGen.cpp                          |  2 +
+ lib/Macros/CMakeLists.txt                     |  2 +-
+ lib/PrintAsClang/DeclAndTypePrinter.cpp       |  3 +
+ lib/SymbolGraphGen/AvailabilityMixin.cpp      |  2 +
+ lib/Tooling/libSwiftScan/CMakeLists.txt       |  2 +-
+ stdlib/cmake/modules/AddSwiftStdlib.cmake     |  4 +
+ stdlib/cmake/modules/SwiftSource.cmake        |  4 +-
+ .../StdlibUnittest/StdlibUnittest.swift       |  5 ++
+ .../SwiftPrivateLibcExtras/Subprocess.swift   |  7 ++
+ .../ThreadBarriers.swift                      |  6 ++
+ .../SwiftReflectionTest/CMakeLists.txt        |  1 +
+ stdlib/public/Platform/POSIXError.swift       | 76 +++++++++++++++++++
+ .../public/SwiftShims/swift/shims/LibcShims.h |  4 +-
+ stdlib/public/core/CTypes.swift               |  1 +
+ stdlib/public/runtime/Backtrace.cpp           |  4 +
+ .../cmake/modules/AddSwiftSourceKit.cmake     |  4 +-
+ .../lib/SwiftLang/SwiftDocSupport.cpp         |  4 +
+ 27 files changed, 159 insertions(+), 22 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e4cbfb844e0..0085c01e4f8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1005,7 +1005,7 @@ endif()
+ 
+ if(SWIFT_INCLUDE_TOOLS AND SWIFT_BUILD_SWIFT_SYNTAX AND SWIFT_ENABLE_SWIFT_IN_SWIFT)
+   # Only "HOSTTOOLS" is supported in Linux when Swift parser integration is enabled.
+-  if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|OPENBSD|FREEBSD" AND NOT BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
++  if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|OPENBSD|FREEBSD|HAIKU" AND NOT BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+     message(WARNING "Force setting BOOTSTRAPPING=HOSTTOOLS because Swift parser integration is enabled")
+     set(BOOTSTRAPPING_MODE "HOSTTOOLS")
+     if(NOT CMAKE_Swift_COMPILER)
+diff --git a/cmake/modules/AddPureSwift.cmake b/cmake/modules/AddPureSwift.cmake
+index c37037762c5..565042c1998 100644
+--- a/cmake/modules/AddPureSwift.cmake
++++ b/cmake/modules/AddPureSwift.cmake
+@@ -113,7 +113,7 @@ function(_set_swift_cxx_interop_options name)
+ endfunction()
+ 
+ function(_set_pure_swift_link_flags name relpath_to_lib_dir)
+-  if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++  if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+     # Don't add builder's stdlib RPATH automatically.
+     target_compile_options(${name} PRIVATE
+       $<$<COMPILE_LANGUAGE:Swift>:-no-toolchain-stdlib-rpath>
+@@ -426,7 +426,7 @@ function(add_pure_swift_host_tool name)
+     set_property(TARGET ${name}
+       APPEND PROPERTY INSTALL_RPATH
+         "@executable_path/../lib/swift/host")
+-  elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++  elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+     set_property(TARGET ${name}
+       APPEND PROPERTY INSTALL_RPATH
+         "$ORIGIN/../lib/swift/host")
+diff --git a/cmake/modules/AddSwift.cmake b/cmake/modules/AddSwift.cmake
+index 3e51d48dd17..4689999730a 100644
+--- a/cmake/modules/AddSwift.cmake
++++ b/cmake/modules/AddSwift.cmake
+@@ -539,7 +539,7 @@ function(_add_swift_runtime_link_flags target relpath_to_lib_dir bootstrapping)
+     set_property(TARGET ${target} APPEND_STRING PROPERTY
+                  LINK_FLAGS " -lobjc ")
+ 
+-  elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|WINDOWS")
++  elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU|WINDOWS")
+     set(swiftrt "swiftImageRegistrationObject${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_OBJECT_FORMAT}-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH}")
+     if(ASRLF_BOOTSTRAPPING_MODE MATCHES "HOSTTOOLS|CROSSCOMPILE")
+       if(ASRLF_BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+diff --git a/cmake/modules/SwiftUtils.cmake b/cmake/modules/SwiftUtils.cmake
+index daeb693fb7b..6826607db07 100644
+--- a/cmake/modules/SwiftUtils.cmake
++++ b/cmake/modules/SwiftUtils.cmake
+@@ -108,7 +108,7 @@ function(get_bootstrapping_swift_lib_dir bs_lib_dir bootstrapping)
+       get_bootstrapping_path(bs_lib_dir ${lib_dir} "1")
+     endif()
+   elseif(BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+-    if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++    if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+       # Compiler's INSTALL_RPATH is set to libs in the build directory
+       # For building stdlib, use stdlib in the builder's resource directory
+       # because the runtime may not be built yet.
+diff --git a/include/swift/AST/PlatformKinds.def b/include/swift/AST/PlatformKinds.def
+index dd10bf495b6..678d186d950 100644
+--- a/include/swift/AST/PlatformKinds.def
++++ b/include/swift/AST/PlatformKinds.def
+@@ -35,6 +35,7 @@ AVAILABILITY_PLATFORM(macOSApplicationExtension, "application extensions for mac
+ AVAILABILITY_PLATFORM(macCatalyst, "Mac Catalyst")
+ AVAILABILITY_PLATFORM(macCatalystApplicationExtension, "application extensions for Mac Catalyst")
+ AVAILABILITY_PLATFORM(OpenBSD, "OpenBSD")
++AVAILABILITY_PLATFORM(Haiku, "Haiku")
+ AVAILABILITY_PLATFORM(Windows, "Windows")
+ 
+ #undef AVAILABILITY_PLATFORM
+diff --git a/lib/AST/PlatformKind.cpp b/lib/AST/PlatformKind.cpp
+index b8026af51a0..e41cfb77eab 100644
+--- a/lib/AST/PlatformKind.cpp
++++ b/lib/AST/PlatformKind.cpp
+@@ -117,6 +117,7 @@ swift::basePlatformForExtensionPlatform(PlatformKind Platform) {
+   case PlatformKind::watchOS:
+   case PlatformKind::visionOS:
+   case PlatformKind::OpenBSD:
++  case PlatformKind::Haiku:
+   case PlatformKind::Windows:
+   case PlatformKind::none:
+     return std::nullopt;
+@@ -160,6 +161,8 @@ static bool isPlatformActiveForTarget(PlatformKind Platform,
+       return Target.isXROS();
+     case PlatformKind::OpenBSD:
+       return Target.isOSOpenBSD();
++    case PlatformKind::Haiku:
++      return Target.isOSHaiku();
+     case PlatformKind::Windows:
+       return Target.isOSWindows();
+     case PlatformKind::none:
+diff --git a/lib/Basic/Default/TaskQueue.inc b/lib/Basic/Default/TaskQueue.inc
+index fd590e81d5e..b7d3afd959d 100644
+--- a/lib/Basic/Default/TaskQueue.inc
++++ b/lib/Basic/Default/TaskQueue.inc
+@@ -55,7 +55,7 @@ unsigned TaskQueue::getNumberOfParallelTasks() const {
+ void TaskQueue::addTask(const char *ExecPath, ArrayRef<const char *> Args,
+                         ArrayRef<const char *> Env, void *Context,
+                         bool SeparateErrors) {
+-  auto T = make_unique<Task>(ExecPath, Args, Env, Context, SeparateErrors);
++  auto T = std::make_unique<Task>(ExecPath, Args, Env, Context, SeparateErrors);
+   QueuedTasks.push(std::move(T));
+ }
+ 
+diff --git a/lib/ClangImporter/ClangImporter.cpp b/lib/ClangImporter/ClangImporter.cpp
+index 47361b38a0f..25a41e2de12 100644
+--- a/lib/ClangImporter/ClangImporter.cpp
++++ b/lib/ClangImporter/ClangImporter.cpp
+@@ -2566,6 +2566,10 @@ PlatformAvailability::PlatformAvailability(const LangOptions &langOpts)
+     deprecatedAsUnavailableMessage = "";
+     break;
+ 
++  case PlatformKind::Haiku:
++    deprecatedAsUnavailableMessage = "";
++    break;
++
+   case PlatformKind::Windows:
+     deprecatedAsUnavailableMessage = "";
+     break;
+@@ -2612,6 +2616,9 @@ bool PlatformAvailability::isPlatformRelevant(StringRef name) const {
+   case PlatformKind::OpenBSD:
+     return name == "openbsd";
+ 
++  case PlatformKind::Haiku:
++    return name == "haiku";
++
+   case PlatformKind::Windows:
+     return name == "windows";
+ 
+@@ -2684,6 +2691,10 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
+     // No deprecation filter on OpenBSD
+     return false;
+ 
++  case PlatformKind::Haiku:
++    // No deprecation filter on Haiku
++    return false;
++
+   case PlatformKind::Windows:
+     // No deprecation filter on Windows
+     return false;
+diff --git a/lib/ClangImporter/ClangIncludePaths.cpp b/lib/ClangImporter/ClangIncludePaths.cpp
+index 948b99876f0..2f337a416af 100644
+--- a/lib/ClangImporter/ClangIncludePaths.cpp
++++ b/lib/ClangImporter/ClangIncludePaths.cpp
+@@ -220,13 +220,18 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
+   // Ideally we would check that all of the headers referenced from the
+   // modulemap are present.
+   Path libcDir;
+-  if (auto dir = findFirstIncludeDir(
+-          parsedIncludeArgs, {"inttypes.h", "unistd.h", "stdint.h"}, vfs)) {
+-    libcDir = dir.value();
++
++  if(triple.isOSHaiku() == true) {
++    libcDir = "/boot/system/develop/headers/posix/";
+   } else {
+-    if (!suppressDiagnostic)
+-      ctx.Diags.diagnose(SourceLoc(), diag::libc_not_found, triple.str());
+-    return {};
++    if (auto dir = findFirstIncludeDir(
++            parsedIncludeArgs, {"inttypes.h", "unistd.h", "stdint.h"}, vfs)) {
++      libcDir = dir.value();
++    } else {
++      if (!suppressDiagnostic)
++        ctx.Diags.diagnose(SourceLoc(), diag::libc_not_found, triple.str());
++      return {};
++    }
+   }
+ 
+   Path actualModuleMapPath;
+@@ -637,7 +642,7 @@ ClangInvocationFileMapping swift::getClangInvocationFileMapping(
+       llvm::sys::path::remove_filename(sysroot);
+     }
+   } else if (triple.isOSGlibc() || triple.isOSOpenBSD() ||
+-             triple.isOSFreeBSD()) {
++             triple.isOSFreeBSD() || triple.isOSHaiku()) {
+     // BSD/Linux Mappings
+     libcFileMapping = getLibcFileMapping(ctx, "glibc.modulemap",
+                                          StringRef("SwiftGlibc.h"), vfs,
+diff --git a/lib/DriverTool/swift_dependency_tool_main.cpp b/lib/DriverTool/swift_dependency_tool_main.cpp
+index 71c458739ac..6b3f7c3ade6 100644
+--- a/lib/DriverTool/swift_dependency_tool_main.cpp
++++ b/lib/DriverTool/swift_dependency_tool_main.cpp
+@@ -32,7 +32,7 @@ using namespace fine_grained_dependencies;
+ 
+ // This introduces a redefinition wherever std::is_same_t<size_t, uint64_t>
+ // holds.
+-#if !(defined(__linux__) || defined(_WIN64) || defined(__FreeBSD__))
++#if !(defined(__linux__) || defined(_WIN64) || defined(__FreeBSD__) || defined(__HAIKU__))
+ LLVM_YAML_DECLARE_SCALAR_TRAITS(size_t, QuotingType::None)
+ #endif
+ LLVM_YAML_DECLARE_ENUM_TRAITS(swift::fine_grained_dependencies::NodeKind)
+@@ -92,7 +92,7 @@ namespace llvm {
+ namespace yaml {
+ // This introduces a redefinition wherever std::is_same_t<size_t, uint64_t>
+ // holds.
+-#if !(defined(__linux__) || defined(_WIN64) || defined(__FreeBSD__))
++#if !(defined(__linux__) || defined(_WIN64) || defined(__FreeBSD__) || defined(__HAIKU__))
+ void ScalarTraits<size_t>::output(const size_t &Val, void *, raw_ostream &out) {
+   out << Val;
+ }
+diff --git a/lib/IRGen/TBDGen.cpp b/lib/IRGen/TBDGen.cpp
+index 3566a1222f1..df5bc41ff0c 100644
+--- a/lib/IRGen/TBDGen.cpp
++++ b/lib/IRGen/TBDGen.cpp
+@@ -245,6 +245,8 @@ getLinkerPlatformId(OriginallyDefinedInAttr::ActiveVersion Ver,
+   switch(Ver.Platform) {
+   case swift::PlatformKind::none:
+     llvm_unreachable("cannot find platform kind");
++  case swift::PlatformKind::Haiku:
++    llvm_unreachable("not used for this platform");
+   case swift::PlatformKind::OpenBSD:
+     llvm_unreachable("not used for this platform");
+   case swift::PlatformKind::Windows:
+diff --git a/lib/Macros/CMakeLists.txt b/lib/Macros/CMakeLists.txt
+index bd9e62183e3..bf5de89d076 100644
+--- a/lib/Macros/CMakeLists.txt
++++ b/lib/Macros/CMakeLists.txt
+@@ -47,7 +47,7 @@ function(add_swift_macro_library name)
+   _set_pure_swift_link_flags(${name} "${relpath_to_lib}")
+ 
+   # Add rpath to 'lib/host'
+-  if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++  if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+     set_property(TARGET ${name}
+       APPEND PROPERTY INSTALL_RPATH "$ORIGIN/..")
+   endif()
+diff --git a/lib/PrintAsClang/DeclAndTypePrinter.cpp b/lib/PrintAsClang/DeclAndTypePrinter.cpp
+index 934970a4179..32c7de4ddb4 100644
+--- a/lib/PrintAsClang/DeclAndTypePrinter.cpp
++++ b/lib/PrintAsClang/DeclAndTypePrinter.cpp
+@@ -1799,6 +1799,9 @@ public:
+       case PlatformKind::OpenBSD:
+         plat = "openbsd";
+         break;
++      case PlatformKind::Haiku:
++        plat = "haiku";
++        break;
+       case PlatformKind::Windows:
+         plat = "windows";
+         break;
+diff --git a/lib/SymbolGraphGen/AvailabilityMixin.cpp b/lib/SymbolGraphGen/AvailabilityMixin.cpp
+index ece561a30ec..e0e0e80d3c5 100644
+--- a/lib/SymbolGraphGen/AvailabilityMixin.cpp
++++ b/lib/SymbolGraphGen/AvailabilityMixin.cpp
+@@ -56,6 +56,8 @@ StringRef getDomain(const SemanticAvailableAttr &AvAttr) {
+       return { "visionOSAppExtension" };
+     case swift::PlatformKind::OpenBSD:
+       return { "OpenBSD" };
++    case swift::PlatformKind::Haiku:
++      return { "Haiku" };
+     case swift::PlatformKind::Windows:
+       return { "Windows" };
+     case swift::PlatformKind::none:
+diff --git a/lib/Tooling/libSwiftScan/CMakeLists.txt b/lib/Tooling/libSwiftScan/CMakeLists.txt
+index cd68ea874a6..0612979718b 100644
+--- a/lib/Tooling/libSwiftScan/CMakeLists.txt
++++ b/lib/Tooling/libSwiftScan/CMakeLists.txt
+@@ -31,7 +31,7 @@ set_target_properties(libSwiftScan
+     PROPERTIES
+     OUTPUT_NAME ${SWIFT_SCAN_LIB_NAME})
+ 
+-if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD" AND BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
++if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU" AND BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+   # Runtime INSTALL_RPATH are set by 'add_swift_host_library', but that expects
+   # libSwiftScan be installed in 'lib'. But since it's actually installed in 'lib/swift/host',
+   # we need to have correct swift runtime path to 'lib/swift/{platform}'.
+diff --git a/stdlib/cmake/modules/AddSwiftStdlib.cmake b/stdlib/cmake/modules/AddSwiftStdlib.cmake
+index 5021409ba06..39f754777d5 100644
+--- a/stdlib/cmake/modules/AddSwiftStdlib.cmake
++++ b/stdlib/cmake/modules/AddSwiftStdlib.cmake
+@@ -1329,6 +1329,10 @@ function(add_swift_target_library_single target name)
+     set_target_properties("${target}"
+       PROPERTIES
+       INSTALL_RPATH "$ORIGIN")
++  elseif("${SWIFTLIB_SINGLE_SDK}" STREQUAL "HAIKU")
++      set_target_properties("${target}"
++        PROPERTIES
++        INSTALL_RPATH "$ORIGIN")
+   endif()
+ 
+   set_target_properties("${target}" PROPERTIES BUILD_WITH_INSTALL_RPATH YES)
+diff --git a/stdlib/cmake/modules/SwiftSource.cmake b/stdlib/cmake/modules/SwiftSource.cmake
+index 8ec33e9a74a..fa508c758ce 100644
+--- a/stdlib/cmake/modules/SwiftSource.cmake
++++ b/stdlib/cmake/modules/SwiftSource.cmake
+@@ -930,7 +930,7 @@ function(_compile_swift_files
+   set(custom_env "PYTHONIOENCODING=UTF8")
+   if(SWIFTFILE_IS_STDLIB OR
+      # Linux "hosttools" build require builder's runtime before building the runtime.
+-     (BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS" AND SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++     (BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS" AND SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+   )
+     get_bootstrapping_swift_lib_dir(bs_lib_dir "${SWIFTFILE_BOOTSTRAPPING}")
+     if(bs_lib_dir)
+@@ -939,7 +939,7 @@ function(_compile_swift_files
+       # stdlib in the current stage is not built yet.
+       if(SWIFT_HOST_VARIANT_SDK IN_LIST SWIFT_APPLE_PLATFORMS)
+         list(APPEND custom_env "DYLD_LIBRARY_PATH=${bs_lib_dir}")
+-      elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++      elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+         list(APPEND custom_env "LD_LIBRARY_PATH=${bs_lib_dir}")
+       endif()
+     endif()
+diff --git a/stdlib/private/StdlibUnittest/StdlibUnittest.swift b/stdlib/private/StdlibUnittest/StdlibUnittest.swift
+index 60f1c29bf7f..cc4684c71fa 100644
+--- a/stdlib/private/StdlibUnittest/StdlibUnittest.swift
++++ b/stdlib/private/StdlibUnittest/StdlibUnittest.swift
+@@ -48,6 +48,11 @@ let platformSupportsChildProcesses = false
+ let platformSupportsChildProcesses = true
+ #endif
+ 
++// HAIKU
++#if os(Haiku)
++let EINTR = ((-2147483647 - 1) + 0x7000) + 10
++#endif
++
+ extension String {
+   /// Returns the lines in `self`.
+   public var _lines : [String] {
+diff --git a/stdlib/private/SwiftPrivateLibcExtras/Subprocess.swift b/stdlib/private/SwiftPrivateLibcExtras/Subprocess.swift
+index ad15200ac75..a7e93638803 100644
+--- a/stdlib/private/SwiftPrivateLibcExtras/Subprocess.swift
++++ b/stdlib/private/SwiftPrivateLibcExtras/Subprocess.swift
+@@ -26,6 +26,11 @@ import CRT
+ import WinSDK
+ #endif
+ 
++// HAIKU
++#if os(Haiku)
++let EINTR = ((-2147483647 - 1) + 0x7000) + 10
++#endif
++
+ #if !os(WASI)
+ // No signals support on WASI yet, see https://github.com/WebAssembly/WASI/issues/166.
+ internal func _signalToString(_ signal: Int) -> String {
+@@ -242,6 +247,8 @@ var environ: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?> {
+   return __p_environ().pointee
+   #elseif os(Linux)
+   return __environ
++  #elseif os(Haiku)
++  return __environ
+   #else
+   #error("unsupported platform")
+   #endif
+diff --git a/stdlib/private/SwiftPrivateThreadExtras/ThreadBarriers.swift b/stdlib/private/SwiftPrivateThreadExtras/ThreadBarriers.swift
+index e7c43bf0256..8d4c3281bfc 100644
+--- a/stdlib/private/SwiftPrivateThreadExtras/ThreadBarriers.swift
++++ b/stdlib/private/SwiftPrivateThreadExtras/ThreadBarriers.swift
+@@ -25,6 +25,12 @@ import CRT
+ import WinSDK
+ #endif
+ 
++// HAIKU
++#if os(Haiku)
++let EINVAL: Int32 = ((-2147483647 - 1) + 0x7000) + 22
++#endif
++
++
+ //
+ // Implement pthread barriers.
+ //
+diff --git a/stdlib/private/SwiftReflectionTest/CMakeLists.txt b/stdlib/private/SwiftReflectionTest/CMakeLists.txt
+index d9474ac61bd..91c2e857417 100644
+--- a/stdlib/private/SwiftReflectionTest/CMakeLists.txt
++++ b/stdlib/private/SwiftReflectionTest/CMakeLists.txt
+@@ -30,6 +30,7 @@ if (SWIFT_INCLUDE_TESTS AND SWIFT_BUILD_DYNAMIC_STDLIB)
+     SWIFT_MODULE_DEPENDS_LINUX_STATIC Musl
+     SWIFT_MODULE_DEPENDS_FREEBSD Glibc
+     SWIFT_MODULE_DEPENDS_OPENBSD Glibc
++    SWIFT_MODULE_DEPENDS_HAIKU Glibc
+     SWIFT_MODULE_DEPENDS_WINDOWS CRT
+     INSTALL_IN_COMPONENT stdlib-experimental
+     DARWIN_INSTALL_NAME_DIR "${SWIFT_DARWIN_STDLIB_PRIVATE_INSTALL_NAME_DIR}"
+diff --git a/stdlib/public/Platform/POSIXError.swift b/stdlib/public/Platform/POSIXError.swift
+index a655bd655e4..d1ff32d7bf0 100644
+--- a/stdlib/public/Platform/POSIXError.swift
++++ b/stdlib/public/Platform/POSIXError.swift
+@@ -1084,4 +1084,80 @@ public enum POSIXErrorCode: Int32, Sendable {
+ #endif
+ }
+ 
++#elseif os(Haiku)
++
++/// Enumeration describing POSIX error codes.
++public enum POSIXErrorCode : Int32 {
++    case ENOMEM	          = 0
++    case E2BIG			      = 1
++    case ECHILD			      = 2
++    case EDEADLK			    = 3
++    case EFBIG			      = 4
++    case EMLINK			      = 5
++    case ENFILE			      = 6
++    case ENODEV			      = 7
++    case ENOLCK			      = 8
++    case ENOSYS			      = 9
++    case ENOTTY			      = 10
++    case ENXIO			      = 11
++    case ESPIPE			      = 12
++    case ESRCH			      = 13
++    case EFPOS			      = 14
++    case ESIGPARM		      = 15
++    case EDOM			        = 16
++    case ERANGE			      = 17
++    case EPROTOTYPE		    = 18
++    case EPROTONOSUPPORT	= 19
++    case EPFNOSUPPORT	    = 20
++    case EAFNOSUPPORT	    = 21
++    case EADDRINUSE		    = 22
++    case EADDRNOTAVAIL	  = 23
++    case ENETDOWN		      = 24
++    case ENETUNREACH		  = 25
++    case ENETRESET		    = 26
++    case ECONNABORTED	    = 27
++    case ECONNRESET		    = 28
++    case EISCONN			    = 29
++    case ENOTCONN		      = 30
++    case ESHUTDOWN		    = 31
++    case ECONNREFUSED	    = 32
++    case EHOSTUNREACH	    = 33
++    case ENOPROTOOPT		  = 34
++    case ENOBUFS			    = 35
++    case EINPROGRESS		  = 36
++    case EALREADY		      = 37
++    case EILSEQ			      = 38
++    case ENOMSG			      = 39
++    case ESTALE			      = 40
++    case EOVERFLOW		    = 41
++    case EMSGSIZE		      = 42
++    case EOPNOTSUPP		    = 43
++    case ENOTSOCK		      = 44
++    case EHOSTDOWN		    = 45
++    case EBADMSG			    = 46
++    case ECANCELED		    = 47
++    case EDESTADDRREQ	    = 48
++    case EDQUOT			      = 49
++    case EIDRM			      = 50
++    case EMULTIHOP		    = 51
++    case ENODATA			    = 52
++    case ENOLINK			    = 53
++    case ENOSR			      = 54
++    case ENOSTR			      = 55
++    case ENOTSUP			    = 56
++    case EPROTO			      = 57
++    case ETIME			      = 58
++    case ETXTBSY			    = 59
++    case ENOATTR			    = 60
++    case ENOTRECOVERABLE	= 61
++    case EOWNERDEAD		    = 62
++    case EINTR            = 63
++
++  // /// Operation would block.
++  // public static var EWOULDBLOCK: POSIXErrorCode { return .EAGAIN }
++
++  // /// Operation not supported on transport endpoint
++  // public static var EOPNOTSUPP: POSIXErrorCode { return .ENOTSUP }
++}
++
+ #endif
+diff --git a/stdlib/public/SwiftShims/swift/shims/LibcShims.h b/stdlib/public/SwiftShims/swift/shims/LibcShims.h
+index f727e6cf71c..6462d4bf6af 100644
+--- a/stdlib/public/SwiftShims/swift/shims/LibcShims.h
++++ b/stdlib/public/SwiftShims/swift/shims/LibcShims.h
+@@ -120,6 +120,8 @@ static inline __swift_size_t _swift_stdlib_malloc_size(const void *ptr) {
+   extern __swift_size_t _msize(void *ptr);
+   return _msize(CONST_CAST(void *, ptr));
+ }
++#elif defined(__HAIKU__)
++typedef __swift_uint32_t __swift_mode_t;
+ #else
+ #define HAS_MALLOC_SIZE 0
+ 
+@@ -178,7 +180,7 @@ long double _stdlib_squareRootl(long double _self) {
+ // header which was added in those versions. (Redeclaring the function
+ // would cause an error where `lgamma_r` is ambiguous between the SDK
+ // `_math.lgamma_r` and this `SwiftShims.lgamma_r`.)
+-#if defined(__APPLE__) && !__has_include(<_modules/_math_h.h>)
++#if (defined(__APPLE__) && !__has_include(<_modules/_math_h.h>)) || defined(__HAIKU__)
+ float lgammaf_r(float x, int *psigngam);
+ double lgamma_r(double x, int *psigngam);
+ long double lgammal_r(long double x, int *psigngam);
+diff --git a/stdlib/public/core/CTypes.swift b/stdlib/public/core/CTypes.swift
+index 20ecba2bcf9..7830d0b269a 100644
+--- a/stdlib/public/core/CTypes.swift
++++ b/stdlib/public/core/CTypes.swift
+@@ -88,6 +88,7 @@ public typealias CLongDouble = Double
+ // On Windows, long double is always Double.
+ public typealias CLongDouble = Double
+ #elseif os(Linux)
++#elseif os(Haiku)
+ // On Linux/x86, long double is Float80.
+ // TODO: Fill in definitions for additional architectures as needed. IIRC
+ // armv7 should map to Double, but arm64 and ppc64le should map to Float128,
+diff --git a/stdlib/public/runtime/Backtrace.cpp b/stdlib/public/runtime/Backtrace.cpp
+index f4b835898b5..eecf69311d5 100644
+--- a/stdlib/public/runtime/Backtrace.cpp
++++ b/stdlib/public/runtime/Backtrace.cpp
+@@ -303,6 +303,10 @@ bool isPrivileged() {
+ bool isPrivileged() {
+   return issetugid();
+ }
++#elif defined(__HAIKU__)
++bool isPrivileged() {
++  return 1;
++}
+ #elif _WIN32
+ bool isPrivileged() {
+   return false;
+diff --git a/tools/SourceKit/cmake/modules/AddSwiftSourceKit.cmake b/tools/SourceKit/cmake/modules/AddSwiftSourceKit.cmake
+index c03e4ea508e..e90865f4095 100644
+--- a/tools/SourceKit/cmake/modules/AddSwiftSourceKit.cmake
++++ b/tools/SourceKit/cmake/modules/AddSwiftSourceKit.cmake
+@@ -103,7 +103,7 @@ function(add_sourcekit_swift_runtime_link_flags target path HAS_SWIFT_MODULES)
+                    LINK_FLAGS " -lobjc ")
+ 
+     endif() # HAS_SWIFT_MODULES AND ASKD_BOOTSTRAPPING_MODE
+-  elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD" AND HAS_SWIFT_MODULES AND ASKD_BOOTSTRAPPING_MODE)
++  elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|HAIKU" AND HAS_SWIFT_MODULES AND ASKD_BOOTSTRAPPING_MODE)
+     set(swiftrt "swiftImageRegistrationObject${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_OBJECT_FORMAT}-${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}-${SWIFT_HOST_VARIANT_ARCH}")
+     if(ASKD_BOOTSTRAPPING_MODE MATCHES "HOSTTOOLS|CROSSCOMPILE")
+       if(ASKD_BOOTSTRAPPING_MODE MATCHES "HOSTTOOLS")
+@@ -158,7 +158,7 @@ function(add_sourcekit_swift_runtime_link_flags target path HAS_SWIFT_MODULES)
+       # Add rpath to the host Swift libraries.
+       file(RELATIVE_PATH relative_hostlib_path "${path}" "${SWIFTLIB_DIR}/host/compiler")
+       list(APPEND RPATH_LIST "@loader_path/${relative_hostlib_path}")
+-    elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD")
++    elseif(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|HAIKU")
+       # Add rpath to the host Swift libraries.
+       file(RELATIVE_PATH relative_hostlib_path "${path}" "${SWIFTLIB_DIR}/host/compiler")
+       list(APPEND RPATH_LIST "$ORIGIN/${relative_hostlib_path}")
+diff --git a/tools/SourceKit/lib/SwiftLang/SwiftDocSupport.cpp b/tools/SourceKit/lib/SwiftLang/SwiftDocSupport.cpp
+index 855072cd64d..8168f808a6b 100644
+--- a/tools/SourceKit/lib/SwiftLang/SwiftDocSupport.cpp
++++ b/tools/SourceKit/lib/SwiftLang/SwiftDocSupport.cpp
+@@ -686,6 +686,7 @@ static void reportAvailabilityAttributes(ASTContext &Ctx, const Decl *D,
+   static UIdent PlatformtvOSAppExt("source.availability.platform.tvos_app_extension");
+   static UIdent PlatformWatchOSAppExt("source.availability.platform.watchos_app_extension");
+   static UIdent PlatformOpenBSD("source.availability.platform.openbsd");
++  static UIdent PlatformHaiku("source.availability.platform.haiku");
+   static UIdent PlatformWindows("source.availability.platform.windows");
+   std::vector<SemanticAvailableAttr> Scratch;
+ 
+@@ -736,6 +737,9 @@ static void reportAvailabilityAttributes(ASTContext &Ctx, const Decl *D,
+     case PlatformKind::OpenBSD:
+       PlatformUID = PlatformOpenBSD;
+       break;
++    case PlatformKind::Haiku:
++      PlatformUID = PlatformHaiku;
++      break;
+     case PlatformKind::Windows:
+       PlatformUID = PlatformWindows;
+       break;
+-- 
+2.56.1
+
+
+From fb71ea27b320015aed311fcdeca8b7089cdf0001 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 28 Nov 2026 01:38:16 +0900
+Subject: [PATCH 02/10] Add patch to compile Swift 5.10+ with 5.9.2 haikuport
+ swiftc
+
+- Fix ClangImporter to use libstdc++ for Haiku and make it to build CxxStdlib.swiftmodule
+- Handle swiftc path relative path resolution
+- Don't strip some required symbols by adding `nostart-stop-gc` option to linker
+---
+ SwiftCompilerSources/CMakeLists.txt     |  6 +++++-
+ cmake/modules/AddPureSwift.cmake        |  8 ++++++++
+ cmake/modules/AddSwift.cmake            | 15 +++++++++++++--
+ cmake/modules/SwiftUtils.cmake          |  4 +++-
+ lib/ClangImporter/ClangIncludePaths.cpp |  2 +-
+ lib/SwiftSyntax/CMakeLists.txt          |  5 ++++-
+ stdlib/public/Cxx/std/CMakeLists.txt    |  2 +-
+ 7 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/SwiftCompilerSources/CMakeLists.txt b/SwiftCompilerSources/CMakeLists.txt
+index f3841892244..932fa26b08d 100644
+--- a/SwiftCompilerSources/CMakeLists.txt
++++ b/SwiftCompilerSources/CMakeLists.txt
+@@ -172,7 +172,11 @@ function(add_swift_compiler_modules_library name)
+   # Let Swift discover SwiftShims headers which are included by some headers
+   # under `include/swift`. These are either located next to the compiler (in case of open source toolchains) or
+   # in the SDK (in case a Swift compiler from Xcode)
+-  get_filename_component(swift_exec_bin_dir ${ALS_SWIFT_EXEC} DIRECTORY)
++  if (SWIFT_HOST_VARIANT_SDK STREQUAL "HAIKU")
++    set(swift_exec_bin_dir "/boot/system/bin")
++  else()
++    get_filename_component(swift_exec_bin_dir ${ALS_SWIFT_EXEC} DIRECTORY)
++  endif()
+ 
+   if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+     list(APPEND swift_compile_options "-static")
+diff --git a/cmake/modules/AddPureSwift.cmake b/cmake/modules/AddPureSwift.cmake
+index 565042c1998..ba2c2decb8d 100644
+--- a/cmake/modules/AddPureSwift.cmake
++++ b/cmake/modules/AddPureSwift.cmake
+@@ -125,6 +125,14 @@ function(_set_pure_swift_link_flags name relpath_to_lib_dir)
+         # NOTE: This relies on the ABI being the same as the builder.
+         "$ORIGIN/${relpath_to_lib_dir}swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}"
+     )
++    if(SWIFT_HOST_VARIANT_SDK STREQUAL "HAIKU")
++      set_property(TARGET ${name}
++        APPEND PROPERTY INSTALL_RPATH
++          "/boot/system/lib/swift/${SWIFT_SDK_HAIKU_LIB_SUBDIR}"
++          "/boot/system/lib/swift/${SWIFT_SDK_HAIKU_LIB_SUBDIR}/${SWIFT_HOST_VARIANT_ARCH}"
++          "/boot/system/lib"
++      )
++    endif()
+     # NOTE: At this point we don't have any pure swift executables/shared
+     # libraries required for building runtime/stdlib. So we don't need to add
+     # RPATH to the builder's runtime.
+diff --git a/cmake/modules/AddSwift.cmake b/cmake/modules/AddSwift.cmake
+index 4689999730a..ffb167c99a4 100644
+--- a/cmake/modules/AddSwift.cmake
++++ b/cmake/modules/AddSwift.cmake
+@@ -366,7 +366,8 @@ function(_add_host_variant_link_flags target)
+     target_link_libraries(${target} PRIVATE
+       bsd)
+     target_link_options(${target} PRIVATE
+-      "SHELL:-Xlinker -Bsymbolic")
++      "SHELL:-Xlinker -Bsymbolic"
++      "LINKER:-z,nostart-stop-gc")
+   elseif(SWIFT_HOST_VARIANT_SDK STREQUAL "ANDROID")
+     target_link_libraries(${target} PRIVATE
+       dl
+@@ -547,6 +548,8 @@ function(_add_swift_runtime_link_flags target relpath_to_lib_dir bootstrapping)
+         # installed host toolchain.
+         if(SWIFT_PATH_TO_SWIFT_SDK)
+           set(swift_dir "${SWIFT_PATH_TO_SWIFT_SDK}/usr")
++        elseif(SWIFT_HOST_VARIANT_SDK STREQUAL "HAIKU")
++          set(swift_dir "/boot/system")
+         else()
+           get_filename_component(swift_bin_dir ${SWIFT_EXEC_FOR_SWIFT_MODULES} DIRECTORY)
+           get_filename_component(swift_dir ${swift_bin_dir} DIRECTORY)
+@@ -567,7 +570,15 @@ function(_add_swift_runtime_link_flags target relpath_to_lib_dir bootstrapping)
+       # At runtime, use swiftCore in the current toolchain.
+       # For building stdlib, LD_LIBRARY_PATH will be set to builder's stdlib
+       # FIXME: This assumes the ABI hasn't changed since the builder.
+-      set(swift_runtime_rpath "$ORIGIN/${relpath_to_lib_dir}/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
++      if(SWIFT_HOST_VARIANT_SDK STREQUAL "HAIKU")
++        list(APPEND swift_runtime_rpath
++          "$ORIGIN/${relpath_to_lib_dir}/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}"
++          "/boot/system/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}"
++          "/boot/system/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}/${SWIFT_HOST_VARIANT_ARCH}"
++          "/boot/system/lib")
++      else()
++        set(swift_runtime_rpath "$ORIGIN/${relpath_to_lib_dir}/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
++      endif()
+ 
+     elseif(ASRLF_BOOTSTRAPPING_MODE STREQUAL "BOOTSTRAPPING")
+       # At build time link against the built swift libraries from the
+diff --git a/cmake/modules/SwiftUtils.cmake b/cmake/modules/SwiftUtils.cmake
+index 6826607db07..602d6dd400f 100644
+--- a/cmake/modules/SwiftUtils.cmake
++++ b/cmake/modules/SwiftUtils.cmake
+@@ -108,7 +108,7 @@ function(get_bootstrapping_swift_lib_dir bs_lib_dir bootstrapping)
+       get_bootstrapping_path(bs_lib_dir ${lib_dir} "1")
+     endif()
+   elseif(BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+-    if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
++    if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
+       # Compiler's INSTALL_RPATH is set to libs in the build directory
+       # For building stdlib, use stdlib in the builder's resource directory
+       # because the runtime may not be built yet.
+@@ -116,6 +116,8 @@ function(get_bootstrapping_swift_lib_dir bs_lib_dir bootstrapping)
+       get_filename_component(swift_bin_dir ${CMAKE_Swift_COMPILER} DIRECTORY)
+       get_filename_component(swift_dir ${swift_bin_dir} DIRECTORY)
+       set(bs_lib_dir "${swift_dir}/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
++    elseif(SWIFT_HOST_VARIANT_SDK MATCHES "HAIKU")
++      set(bs_lib_dir "/boot/system/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
+     endif()
+   endif()
+   set(bs_lib_dir ${bs_lib_dir} PARENT_SCOPE)
+diff --git a/lib/ClangImporter/ClangIncludePaths.cpp b/lib/ClangImporter/ClangIncludePaths.cpp
+index 2f337a416af..9aae5eecc57 100644
+--- a/lib/ClangImporter/ClangIncludePaths.cpp
++++ b/lib/ClangImporter/ClangIncludePaths.cpp
+@@ -276,7 +276,7 @@ static void getLibStdCxxFileMapping(
+ 
+   const llvm::Triple &triple = ctx.LangOpts.Target;
+   // We currently only need this when building for Linux.
+-  if (!triple.isOSLinux())
++  if (!triple.isOSLinux() && !triple.isOSHaiku())
+     return;
+   // Android uses libc++, as does our fully static Linux config.
+   if (triple.isAndroid()
+diff --git a/lib/SwiftSyntax/CMakeLists.txt b/lib/SwiftSyntax/CMakeLists.txt
+index 4beb2044689..196e42aaa66 100644
+--- a/lib/SwiftSyntax/CMakeLists.txt
++++ b/lib/SwiftSyntax/CMakeLists.txt
+@@ -16,8 +16,11 @@ set(BUILD_SHARED_LIBS ON)
+ # All libraries in 'swift-syntax' goes to 'lib/swift/host'.
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${SWIFT_HOST_LIBRARIES_DEST_DIR}")
+ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${SWIFT_HOST_LIBRARIES_DEST_DIR}")
+-if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+   set(SWIFT_HOST_LIBRARIES_RPATH "$ORIGIN;$ORIGIN/../${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
++  if(SWIFT_HOST_VARIANT_SDK MATCHES "HAIKU")
++    list(APPEND SWIFT_HOST_LIBRARIES_RPATH "/boot/system/lib/swift/haiku")
++  endif()
+ endif()
+ # Add unique ABI prefix to swift-syntax libraries so that compiler libraries (e.g. sourcekitdInProc)
+ # can be used from tools that has its own swift-syntax libraries as SwiftPM dependencies.
+diff --git a/stdlib/public/Cxx/std/CMakeLists.txt b/stdlib/public/Cxx/std/CMakeLists.txt
+index c8a4b2e1def..37568abab4f 100644
+--- a/stdlib/public/Cxx/std/CMakeLists.txt
++++ b/stdlib/public/Cxx/std/CMakeLists.txt
+@@ -78,7 +78,7 @@ add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_O
+     DEPLOYMENT_VERSION_XROS ${COMPATIBILITY_MINIMUM_DEPLOYMENT_VERSION_XROS}
+ 
+     LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
+-    TARGET_SDKS ALL_APPLE_PLATFORMS LINUX LINUX_STATIC WINDOWS ANDROID
++    TARGET_SDKS ALL_APPLE_PLATFORMS LINUX LINUX_STATIC WINDOWS ANDROID HAIKU
+     MACCATALYST_BUILD_FLAVOR zippered
+     INSTALL_IN_COMPONENT compiler
+     INSTALL_BINARY_SWIFTMODULE NON_DARWIN_ONLY
+-- 
+2.56.1
+
+
+From 0fda28faf07d2132ceba735068fb22e7c35903d1 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Fri, 11 Dec 2026 03:35:47 +0900
+Subject: [PATCH 03/10] Patches for 6.2.4
+
+---
+ lib/AST/PlatformKind.cpp                  | 3 +++
+ lib/Basic/Default/TaskQueue.inc           | 2 +-
+ lib/Basic/Unix/TaskQueue.inc              | 4 ++++
+ lib/Driver/Compilation.cpp                | 4 ++++
+ lib/Frontend/CompilerInvocation.cpp       | 2 +-
+ stdlib/public/Concurrency/Actor.cpp       | 2 +-
+ stdlib/public/Concurrency/Clock.cpp       | 8 ++++----
+ stdlib/public/runtime/SwiftTLSContext.cpp | 2 +-
+ 8 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/lib/AST/PlatformKind.cpp b/lib/AST/PlatformKind.cpp
+index e41cfb77eab..844f693a17e 100644
+--- a/lib/AST/PlatformKind.cpp
++++ b/lib/AST/PlatformKind.cpp
+@@ -288,6 +288,8 @@ swift::tripleOSTypeForPlatform(PlatformKind platform) {
+     return llvm::Triple::XROS;
+   case PlatformKind::OpenBSD:
+     return llvm::Triple::OpenBSD;
++  case PlatformKind::Haiku:
++    return llvm::Triple::Haiku;
+   case PlatformKind::Windows:
+     return llvm::Triple::Win32;
+   case PlatformKind::none:
+@@ -323,6 +325,7 @@ bool swift::isPlatformSPI(PlatformKind Platform) {
+   case PlatformKind::visionOS:
+   case PlatformKind::visionOSApplicationExtension:
+   case PlatformKind::OpenBSD:
++  case PlatformKind::Haiku:
+   case PlatformKind::Windows:
+   case PlatformKind::none:
+     return false;
+diff --git a/lib/Basic/Default/TaskQueue.inc b/lib/Basic/Default/TaskQueue.inc
+index b7d3afd959d..486a1e1aa46 100644
+--- a/lib/Basic/Default/TaskQueue.inc
++++ b/lib/Basic/Default/TaskQueue.inc
+@@ -81,7 +81,7 @@ bool TaskQueue::execute(TaskBeganCallback Began, TaskFinishedCallback Finished,
+     }
+ 
+     std::string ErrMsg;
+-    T->PI = Wait(T->PI, 0, true, &ErrMsg);
++    T->PI = Wait(T->PI, std::nullopt, &ErrMsg, nullptr, true);
+     int ReturnCode = T->PI.ReturnCode;
+ 
+     auto StdoutBuffer = llvm::MemoryBuffer::getFile(T->StdoutPath);
+diff --git a/lib/Basic/Unix/TaskQueue.inc b/lib/Basic/Unix/TaskQueue.inc
+index 3aaf9ffe93d..4b40408ff80 100644
+--- a/lib/Basic/Unix/TaskQueue.inc
++++ b/lib/Basic/Unix/TaskQueue.inc
+@@ -615,7 +615,11 @@ waitForPid(const pid_t pidToWaitFor) {
+       return std::make_pair(Status, ProcInfo);
+     assert(pidFromWait == -1 &&
+            "Did not pass WNOHANG, should only get pidToWaitFor or -1");
++#ifdef __HAIKU__
++    if (errno != EINTR)
++#else
+     if (errno == ECHILD || errno == EINVAL)
++#endif
+       return std::make_pair(std::nullopt, TaskProcessInformation(pidToWaitFor));
+   }
+ }
+diff --git a/lib/Driver/Compilation.cpp b/lib/Driver/Compilation.cpp
+index a1041a08871..9dea91a173d 100644
+--- a/lib/Driver/Compilation.cpp
++++ b/lib/Driver/Compilation.cpp
+@@ -974,6 +974,10 @@ namespace driver {
+ 
+   public:
+     Compilation::Result takeResult() && {
++#ifdef __HAIKU__
++      if (AnyAbnormalExit && ResultCode == 0)
++        ResultCode = -2;
++#endif
+       if (ResultCode == 0)
+         ResultCode = Comp.getDiags().hadAnyError();
+       const bool hadAbnormalExit = hadAnyAbnormalExit();
+diff --git a/lib/Frontend/CompilerInvocation.cpp b/lib/Frontend/CompilerInvocation.cpp
+index ed413f2be91..452d448b854 100644
+--- a/lib/Frontend/CompilerInvocation.cpp
++++ b/lib/Frontend/CompilerInvocation.cpp
+@@ -397,7 +397,7 @@ void CompilerInvocation::computeCXXStdlibOptions() {
+     // (see https://reviews.llvm.org/D101479).
+     LangOpts.CXXStdlib = CXXStdlibKind::Msvcprt;
+     LangOpts.PlatformDefaultCXXStdlib = CXXStdlibKind::Msvcprt;
+-  } else if (LangOpts.Target.isOSLinux() || LangOpts.Target.isOSDarwin()) {
++  } else if (LangOpts.Target.isOSLinux() || LangOpts.Target.isOSDarwin() || LangOpts.Target.isOSHaiku()) {
+     auto [clangDriver, clangDiagEngine] =
+         ClangImporter::createClangDriver(LangOpts, ClangImporterOpts);
+     auto clangDriverArgs = ClangImporter::createClangArgs(
+diff --git a/stdlib/public/Concurrency/Actor.cpp b/stdlib/public/Concurrency/Actor.cpp
+index e6b843cfb90..ff0c09b2c25 100644
+--- a/stdlib/public/Concurrency/Actor.cpp
++++ b/stdlib/public/Concurrency/Actor.cpp
+@@ -72,7 +72,7 @@
+ #include <unwind.h>
+ #endif
+ 
+-#if defined(__ELF__)
++#if defined(__ELF__) && !defined(__HAIKU__)
+ #include <sys/syscall.h>
+ #endif
+ 
+diff --git a/stdlib/public/Concurrency/Clock.cpp b/stdlib/public/Concurrency/Clock.cpp
+index 0ae357a5dda..7cf97cd7d83 100644
+--- a/stdlib/public/Concurrency/Clock.cpp
++++ b/stdlib/public/Concurrency/Clock.cpp
+@@ -48,7 +48,7 @@ void swift_get_time(
+       clock_gettime(CLOCK_BOOTTIME, &continuous);
+ #elif defined(__APPLE__)
+       clock_gettime(CLOCK_MONOTONIC_RAW, &continuous);
+-#elif (defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__wasi__))
++#elif (defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__wasi__) || defined(__HAIKU__))
+       clock_gettime(CLOCK_MONOTONIC, &continuous);
+ #elif defined(_WIN32)
+       // This needs to match what swift-corelibs-libdispatch does
+@@ -81,7 +81,7 @@ void swift_get_time(
+       clock_gettime(CLOCK_MONOTONIC, &suspending);
+ #elif defined(__APPLE__)
+       clock_gettime(CLOCK_UPTIME_RAW, &suspending);
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__HAIKU__)
+       clock_gettime(CLOCK_MONOTONIC, &suspending);
+ #elif (defined(__OpenBSD__) || defined(__FreeBSD__))
+       clock_gettime(CLOCK_UPTIME, &suspending);
+@@ -128,7 +128,7 @@ switch (clock_id) {
+       clock_getres(CLOCK_BOOTTIME, &continuous);
+ #elif defined(__APPLE__)
+       clock_getres(CLOCK_MONOTONIC_RAW, &continuous);
+-#elif (defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__wasi__))
++#elif (defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__wasi__) || defined(__HAIKU__))
+       clock_getres(CLOCK_MONOTONIC, &continuous);
+ #elif defined(_WIN32)
+       continuous.tv_sec = 0;
+@@ -151,7 +151,7 @@ switch (clock_id) {
+       clock_getres(CLOCK_MONOTONIC_RAW, &suspending);
+ #elif defined(__APPLE__)
+       clock_getres(CLOCK_UPTIME_RAW, &suspending);
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__HAIKU__)
+       clock_getres(CLOCK_MONOTONIC, &suspending);
+ #elif (defined(__OpenBSD__) || defined(__FreeBSD__))
+       clock_getres(CLOCK_UPTIME, &suspending);
+diff --git a/stdlib/public/runtime/SwiftTLSContext.cpp b/stdlib/public/runtime/SwiftTLSContext.cpp
+index 3959c1d4fa4..05e5d063fb6 100644
+--- a/stdlib/public/runtime/SwiftTLSContext.cpp
++++ b/stdlib/public/runtime/SwiftTLSContext.cpp
+@@ -37,7 +37,7 @@ SwiftTLSContext &SwiftTLSContext::get() {
+   swift::tls_set(swift::tls_key::runtime, ctx);
+   return *ctx;
+ 
+-#elif defined(SWIFT_THREAD_LOCAL)
++#elif defined(SWIFT_THREAD_LOCAL) && !defined(__HAIKU__)
+ 
+   // If we have the thread local attribute, use that
+   // (note that this happens for the no-threads case too)
+-- 
+2.56.1
+
+
+From fa6ff3972931c145bd1a1da8ba674b16b5ba5817 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sun, 20 Dec 2026 09:20:37 +0900
+Subject: [PATCH 04/10] Fix _Concurrency implicit import
+
+---
+ cmake/modules/SwiftUtils.cmake                |  7 +++---
+ lib/ClangImporter/ClangIncludePaths.cpp       | 16 ++++++------
+ lib/Frontend/Frontend.cpp                     |  2 ++
+ stdlib/public/Concurrency/CMakeLists.txt      |  1 +
+ .../Concurrency/PlatformExecutorHaiku.swift   | 25 +++++++++++++++++++
+ 5 files changed, 39 insertions(+), 12 deletions(-)
+ create mode 100644 stdlib/public/Concurrency/PlatformExecutorHaiku.swift
+
+diff --git a/cmake/modules/SwiftUtils.cmake b/cmake/modules/SwiftUtils.cmake
+index 602d6dd400f..fd61763aea0 100644
+--- a/cmake/modules/SwiftUtils.cmake
++++ b/cmake/modules/SwiftUtils.cmake
+@@ -108,7 +108,7 @@ function(get_bootstrapping_swift_lib_dir bs_lib_dir bootstrapping)
+       get_bootstrapping_path(bs_lib_dir ${lib_dir} "1")
+     endif()
+   elseif(BOOTSTRAPPING_MODE STREQUAL "HOSTTOOLS")
+-    if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD")
++    if(SWIFT_HOST_VARIANT_SDK MATCHES "LINUX|ANDROID|OPENBSD|FREEBSD|HAIKU")
+       # Compiler's INSTALL_RPATH is set to libs in the build directory
+       # For building stdlib, use stdlib in the builder's resource directory
+       # because the runtime may not be built yet.
+@@ -116,8 +116,9 @@ function(get_bootstrapping_swift_lib_dir bs_lib_dir bootstrapping)
+       get_filename_component(swift_bin_dir ${CMAKE_Swift_COMPILER} DIRECTORY)
+       get_filename_component(swift_dir ${swift_bin_dir} DIRECTORY)
+       set(bs_lib_dir "${swift_dir}/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
+-    elseif(SWIFT_HOST_VARIANT_SDK MATCHES "HAIKU")
+-      set(bs_lib_dir "/boot/system/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
++      if(NOT EXISTS "${bs_lib_dir}" AND SWIFT_HOST_VARIANT_SDK MATCHES "HAIKU")
++        set(bs_lib_dir "/boot/system/lib/swift/${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_LIB_SUBDIR}")
++      endif()
+     endif()
+   endif()
+   set(bs_lib_dir ${bs_lib_dir} PARENT_SCOPE)
+diff --git a/lib/ClangImporter/ClangIncludePaths.cpp b/lib/ClangImporter/ClangIncludePaths.cpp
+index 9aae5eecc57..bd6cb87f121 100644
+--- a/lib/ClangImporter/ClangIncludePaths.cpp
++++ b/lib/ClangImporter/ClangIncludePaths.cpp
+@@ -221,17 +221,15 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
+   // modulemap are present.
+   Path libcDir;
+ 
+-  if(triple.isOSHaiku() == true) {
++  if (auto dir = findFirstIncludeDir(
++          parsedIncludeArgs, {"inttypes.h", "unistd.h", "stdint.h"}, vfs)) {
++    libcDir = dir.value();
++  } else if(triple.isOSHaiku() == true) {
+     libcDir = "/boot/system/develop/headers/posix/";
+   } else {
+-    if (auto dir = findFirstIncludeDir(
+-            parsedIncludeArgs, {"inttypes.h", "unistd.h", "stdint.h"}, vfs)) {
+-      libcDir = dir.value();
+-    } else {
+-      if (!suppressDiagnostic)
+-        ctx.Diags.diagnose(SourceLoc(), diag::libc_not_found, triple.str());
+-      return {};
+-    }
++    if (!suppressDiagnostic)
++      ctx.Diags.diagnose(SourceLoc(), diag::libc_not_found, triple.str());
++    return {};
+   }
+ 
+   Path actualModuleMapPath;
+diff --git a/lib/Frontend/Frontend.cpp b/lib/Frontend/Frontend.cpp
+index 739b3160235..5175f43507e 100644
+--- a/lib/Frontend/Frontend.cpp
++++ b/lib/Frontend/Frontend.cpp
+@@ -1125,6 +1125,8 @@ static bool shouldImportConcurrencyByDefault(const llvm::Triple &target) {
+     return true;
+   if (target.isOSFreeBSD())
+     return true;
++  if (target.isOSHaiku())
++    return true;
+ #endif
+   return false;
+ }
+diff --git a/stdlib/public/Concurrency/CMakeLists.txt b/stdlib/public/Concurrency/CMakeLists.txt
+index d3a5011058c..c5f9b6ae479 100644
+--- a/stdlib/public/Concurrency/CMakeLists.txt
++++ b/stdlib/public/Concurrency/CMakeLists.txt
+@@ -166,6 +166,7 @@ set(SWIFT_RUNTIME_CONCURRENCY_SWIFT_SOURCES
+   PlatformExecutorWindows.swift
+   PlatformExecutorOpenBSD.swift
+   PlatformExecutorFreeBSD.swift
++  PlatformExecutorHaiku.swift
+ )
+ 
+ set(SWIFT_RUNTIME_CONCURRENCY_NONEMBEDDED_C_SOURCES
+diff --git a/stdlib/public/Concurrency/PlatformExecutorHaiku.swift b/stdlib/public/Concurrency/PlatformExecutorHaiku.swift
+new file mode 100644
+index 00000000000..03afb1323aa
+--- /dev/null
++++ b/stdlib/public/Concurrency/PlatformExecutorHaiku.swift
+@@ -0,0 +1,25 @@
++//===----------------------------------------------------------------------===//
++//
++// This source file is part of the Swift.org open source project
++//
++// Copyright (c) 2020 - 2025 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++#if !$Embedded && os(Haiku)
++
++import Swift
++
++// The default executors for now are Dispatch-based
++@available(SwiftStdlib 6.2, *)
++struct PlatformExecutorFactory: ExecutorFactory {
++  public static let mainExecutor: any MainExecutor = DispatchMainExecutor()
++  public static let defaultExecutor: any TaskExecutor
++    = DispatchGlobalTaskExecutor()
++}
++
++#endif
+-- 
+2.56.1
+
+
+From b63cc664d2f5b5bcdcdd77e612fbea4992aa4ad1 Mon Sep 17 00:00:00 2001
+From: Erik Eckstein <eeckstein@apple.com>
+Date: Thu, 18 Dec 2025 10:02:05 +0100
+Subject: [PATCH 05/10] LoadableByAddress: handle the `unchecked_bitwise_cast`
+ instruction
+
+Fixes a compiler crash in LoadableByAddress.
+Unfortunately I don't have a test case for this.
+---
+ lib/IRGen/LoadableByAddress.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/lib/IRGen/LoadableByAddress.cpp b/lib/IRGen/LoadableByAddress.cpp
+index f37f17f1b8f..ce1312d5e2d 100644
+--- a/lib/IRGen/LoadableByAddress.cpp
++++ b/lib/IRGen/LoadableByAddress.cpp
+@@ -4304,6 +4304,17 @@ protected:
+     assignment.markForDeletion(bc);
+   }
+ 
++  void visitUncheckedBitwiseCastInst(UncheckedBitwiseCastInst *bc) {
++    auto addr = assignment.getAddressForValue(bc->getOperand());
++    auto builder = assignment.getBuilder(bc->getIterator());
++    auto loaded = builder.createLoad(bc->getLoc(), addr,
++                                     LoadOwnershipQualifier::Unqualified);
++    auto newVal = builder.createUncheckedBitwiseCast(bc->getLoc(), loaded,
++                                                     bc->getType());
++    bc->replaceAllUsesWith(newVal);
++    assignment.markForDeletion(bc);
++  }
++
+   void visitEnumInst(EnumInst *e) {
+     assert(!assignment.isLargeLoadableType(e->getType()));
+     auto opd = e->getOperand();
+-- 
+2.56.1
+
+
+From 1e369727710363a1acf8a214b417618240a2ec0c Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Thu, 24 Dec 2026 05:58:20 +0900
+Subject: [PATCH 06/10] Fix POSIXErrorCode to build swift-foundation
+
+---
+ stdlib/public/Platform/POSIXError.swift | 158 +++++++++++++-----------
+ 1 file changed, 89 insertions(+), 69 deletions(-)
+
+diff --git a/stdlib/public/Platform/POSIXError.swift b/stdlib/public/Platform/POSIXError.swift
+index d1ff32d7bf0..2c103a5e291 100644
+--- a/stdlib/public/Platform/POSIXError.swift
++++ b/stdlib/public/Platform/POSIXError.swift
+@@ -1088,76 +1088,96 @@ public enum POSIXErrorCode: Int32, Sendable {
+ 
+ /// Enumeration describing POSIX error codes.
+ public enum POSIXErrorCode : Int32 {
+-    case ENOMEM	          = 0
+-    case E2BIG			      = 1
+-    case ECHILD			      = 2
+-    case EDEADLK			    = 3
+-    case EFBIG			      = 4
+-    case EMLINK			      = 5
+-    case ENFILE			      = 6
+-    case ENODEV			      = 7
+-    case ENOLCK			      = 8
+-    case ENOSYS			      = 9
+-    case ENOTTY			      = 10
+-    case ENXIO			      = 11
+-    case ESPIPE			      = 12
+-    case ESRCH			      = 13
+-    case EFPOS			      = 14
+-    case ESIGPARM		      = 15
+-    case EDOM			        = 16
+-    case ERANGE			      = 17
+-    case EPROTOTYPE		    = 18
+-    case EPROTONOSUPPORT	= 19
+-    case EPFNOSUPPORT	    = 20
+-    case EAFNOSUPPORT	    = 21
+-    case EADDRINUSE		    = 22
+-    case EADDRNOTAVAIL	  = 23
+-    case ENETDOWN		      = 24
+-    case ENETUNREACH		  = 25
+-    case ENETRESET		    = 26
+-    case ECONNABORTED	    = 27
+-    case ECONNRESET		    = 28
+-    case EISCONN			    = 29
+-    case ENOTCONN		      = 30
+-    case ESHUTDOWN		    = 31
+-    case ECONNREFUSED	    = 32
+-    case EHOSTUNREACH	    = 33
+-    case ENOPROTOOPT		  = 34
+-    case ENOBUFS			    = 35
+-    case EINPROGRESS		  = 36
+-    case EALREADY		      = 37
+-    case EILSEQ			      = 38
+-    case ENOMSG			      = 39
+-    case ESTALE			      = 40
+-    case EOVERFLOW		    = 41
+-    case EMSGSIZE		      = 42
+-    case EOPNOTSUPP		    = 43
+-    case ENOTSOCK		      = 44
+-    case EHOSTDOWN		    = 45
+-    case EBADMSG			    = 46
+-    case ECANCELED		    = 47
+-    case EDESTADDRREQ	    = 48
+-    case EDQUOT			      = 49
+-    case EIDRM			      = 50
+-    case EMULTIHOP		    = 51
+-    case ENODATA			    = 52
+-    case ENOLINK			    = 53
+-    case ENOSR			      = 54
+-    case ENOSTR			      = 55
+-    case ENOTSUP			    = 56
+-    case EPROTO			      = 57
+-    case ETIME			      = 58
+-    case ETXTBSY			    = 59
+-    case ENOATTR			    = 60
+-    case ENOTRECOVERABLE	= 61
+-    case EOWNERDEAD		    = 62
+-    case EINTR            = 63
++    case ENOMEM           = -2147483648 // 0x80000000
++    case EIO              = -2147483647 // 0x80000001
++    case EACCES           = -2147483646 // 0x80000002
++    case EINVAL           = -2147483643 // 0x80000005
++    case ETIMEDOUT        = -2147483639 // 0x80000009
++    case EINTR            = -2147483638 // 0x8000000a
++    case EAGAIN           = -2147483637 // 0x8000000b
++    case EBUSY            = -2147483634 // 0x8000000e
++    case EPERM            = -2147483633 // 0x8000000f
++    case EFAULT           = -2147478783 // 0x80001301
++    case ENOEXEC          = -2147478782 // 0x80001302
++    case EBADF            = -2147459072 // 0x80006000
++    case EEXIST           = -2147459070 // 0x80006002
++    case ENOENT           = -2147459069 // 0x80006003
++    case ENAMETOOLONG     = -2147459068 // 0x80006004
++    case ENOTDIR          = -2147459067 // 0x80006005
++    case ENOTEMPTY        = -2147459066 // 0x80006006
++    case ENOSPC           = -2147459065 // 0x80006007
++    case EROFS            = -2147459064 // 0x80006008
++    case EISDIR           = -2147459063 // 0x80006009
++    case EMFILE           = -2147459062 // 0x8000600a
++    case EXDEV            = -2147459061 // 0x8000600b
++    case ELOOP            = -2147459060 // 0x8000600c
++    case EPIPE            = -2147459059 // 0x8000600d
++    case E2BIG            = -2147454975 // 0x80007001
++    case ECHILD           = -2147454974 // 0x80007002
++    case EDEADLK          = -2147454973 // 0x80007003
++    case EFBIG            = -2147454972 // 0x80007004
++    case EMLINK           = -2147454971 // 0x80007005
++    case ENFILE           = -2147454970 // 0x80007006
++    case ENODEV           = -2147454969 // 0x80007007
++    case ENOLCK           = -2147454968 // 0x80007008
++    case ENOSYS           = -2147454967 // 0x80007009
++    case ENOTTY           = -2147454966 // 0x8000700a
++    case ENXIO            = -2147454965 // 0x8000700b
++    case ESPIPE           = -2147454964 // 0x8000700c
++    case ESRCH            = -2147454963 // 0x8000700d
++    case EFPOS            = -2147454962 // 0x8000700e
++    case ESIGPARM         = -2147454961 // 0x8000700f
++    case EDOM             = -2147454960 // 0x80007010
++    case ERANGE           = -2147454959 // 0x80007011
++    case EPROTOTYPE       = -2147454958 // 0x80007012
++    case EPROTONOSUPPORT  = -2147454957 // 0x80007013
++    case EPFNOSUPPORT     = -2147454956 // 0x80007014
++    case EAFNOSUPPORT     = -2147454955 // 0x80007015
++    case EADDRINUSE       = -2147454954 // 0x80007016
++    case EADDRNOTAVAIL    = -2147454953 // 0x80007017
++    case ENETDOWN         = -2147454952 // 0x80007018
++    case ENETUNREACH      = -2147454951 // 0x80007019
++    case ENETRESET        = -2147454950 // 0x8000701a
++    case ECONNABORTED     = -2147454949 // 0x8000701b
++    case ECONNRESET       = -2147454948 // 0x8000701c
++    case EISCONN          = -2147454947 // 0x8000701d
++    case ENOTCONN         = -2147454946 // 0x8000701e
++    case ESHUTDOWN        = -2147454945 // 0x8000701f
++    case ECONNREFUSED     = -2147454944 // 0x80007020
++    case EHOSTUNREACH     = -2147454943 // 0x80007021
++    case ENOPROTOOPT      = -2147454942 // 0x80007022
++    case ENOBUFS          = -2147454941 // 0x80007023
++    case EINPROGRESS      = -2147454940 // 0x80007024
++    case EALREADY         = -2147454939 // 0x80007025
++    case EILSEQ           = -2147454938 // 0x80007026
++    case ENOMSG           = -2147454937 // 0x80007027
++    case ESTALE           = -2147454936 // 0x80007028
++    case EOVERFLOW        = -2147454935 // 0x80007029
++    case EMSGSIZE         = -2147454934 // 0x8000702a
++    case EOPNOTSUPP       = -2147454933 // 0x8000702b
++    case ENOTSOCK         = -2147454932 // 0x8000702c
++    case EHOSTDOWN        = -2147454931 // 0x8000702d
++    case EBADMSG          = -2147454930 // 0x8000702e
++    case ECANCELED        = -2147454929 // 0x8000702f
++    case EDESTADDRREQ     = -2147454928 // 0x80007030
++    case EDQUOT           = -2147454927 // 0x80007031
++    case EIDRM            = -2147454926 // 0x80007032
++    case EMULTIHOP        = -2147454925 // 0x80007033
++    case ENODATA          = -2147454924 // 0x80007034
++    case ENOLINK          = -2147454923 // 0x80007035
++    case ENOSR            = -2147454922 // 0x80007036
++    case ENOSTR           = -2147454921 // 0x80007037
++    case ENOTSUP          = -2147454920 // 0x80007038
++    case EPROTO           = -2147454919 // 0x80007039
++    case ETIME            = -2147454918 // 0x8000703a
++    case ETXTBSY          = -2147454917 // 0x8000703b
++    case ENOATTR          = -2147454916 // 0x8000703c
++    case ENOTRECOVERABLE  = -2147454915 // 0x8000703d
++    case EOWNERDEAD       = -2147454914 // 0x8000703e
++    case ESOCKTNOSUPPORT  = -2147454913 // 0x8000703f
+ 
+-  // /// Operation would block.
+-  // public static var EWOULDBLOCK: POSIXErrorCode { return .EAGAIN }
+-
+-  // /// Operation not supported on transport endpoint
+-  // public static var EOPNOTSUPP: POSIXErrorCode { return .ENOTSUP }
++    /// Operation would block.
++    public static var EWOULDBLOCK: POSIXErrorCode { return .EAGAIN }
+ }
+ 
+ #endif
+-- 
+2.56.1
+
+
+From 6dd0b3bd66173743c222fedba1065b9510919944 Mon Sep 17 00:00:00 2001
+From: 3405691582 <dsk@google.com>
+Date: Sat, 21 Jun 2025 10:24:55 -0400
+Subject: [PATCH 07/10] Use libpthread primitives for OpenBSD mutexes.
+
+There has been some discussion as to whether this is the right approach,
+centered around internal pointers in the underlying mutex structure.
+After much thought, let's commit this for now. The argument:
+
+* While it is true that OpenBSD has futex(2) and in fact is used in
+  the underlying implementations in Dispatch. I'm not confident right now
+  creating robust locking primitives by hand from futexes.
+  It would be ideal to just delegate all of this to Dispatch, but
+  Dispatch doesn't expose a ready-use API for mutexes. Cobbling one
+  together might be possible, but that would take some time and finesse.
+
+* While recent versions of C and C++ have language support for mutexes,
+  they are implemented in many cases by libpthread anyway, so there
+  is nothing inherently gained right now by not using the pthread API
+  other than portability.
+
+* While the concern for internal pointers for the pthread API is
+  important, the OpenBSD is mitigated by the fact that pthread_mutex_t is
+  pointer-valued on the platform. The concern that this might not always
+  be the case is mitigated by the fact that this commit does not attempt
+  to use the pthread implementation as a catch-all for all platforms.
+
+* The alternative is to use MutexUnavailable, but given Foundation has
+  some dependencies on Mutex, this may cause problems elsewhere
+  throughout the port.
+---
+ stdlib/public/Synchronization/CMakeLists.txt  | 11 ++++
+ .../Synchronization/Mutex/OpenBSDImpl.swift   | 58 +++++++++++++++++++
+ 2 files changed, 69 insertions(+)
+ create mode 100644 stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+
+diff --git a/stdlib/public/Synchronization/CMakeLists.txt b/stdlib/public/Synchronization/CMakeLists.txt
+index 90c1e3dfb7a..bc2dfd49e88 100644
+--- a/stdlib/public/Synchronization/CMakeLists.txt
++++ b/stdlib/public/Synchronization/CMakeLists.txt
+@@ -79,6 +79,13 @@ set(SWIFT_SYNCHRONIZATION_WINDOWS_SOURCES
+   Mutex/WindowsImpl.swift
+ )
+ 
++# OpenBSD sources
++
++set(SWIFT_SYNCHRONIZATION_OPENBSD_SOURCES
++  Mutex/Mutex.swift
++  Mutex/OpenBSDImpl.swift
++)
++
+ set(SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS
+   ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
+   "-enable-builtin-module"
+@@ -112,6 +119,8 @@ add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES
+     ${SWIFT_SYNCHRONIZATION_WASM_SOURCES}
+   SWIFT_SOURCES_DEPENDS_WINDOWS
+     ${SWIFT_SYNCHRONIZATION_WINDOWS_SOURCES}
++  SWIFT_SOURCES_DEPENDS_OPENBSD
++    ${SWIFT_SYNCHRONIZATION_OPENBSD_SOURCES}
+   SWIFT_SOURCES_DEPENDS_FREESTANDING
+     Mutex/MutexUnavailable.swift
+ 
+@@ -135,6 +144,8 @@ add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES
+     Android
+   SWIFT_MODULE_DEPENDS_WINDOWS
+     WinSDK
++  SWIFT_MODULE_DEPENDS_OPENBSD
++    Glibc
+ 
+   SWIFT_COMPILE_FLAGS
+     ${SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS}
+diff --git a/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift b/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+new file mode 100644
+index 00000000000..ad4de24cf28
+--- /dev/null
++++ b/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+@@ -0,0 +1,58 @@
++//===----------------------------------------------------------------------===//
++//
++// This source file is part of the Swift Atomics open source project
++//
++// Copyright (c) 2024 Apple Inc. and the Swift project authors
++// Licensed under Apache License v2.0 with Runtime Library Exception
++//
++// See https://swift.org/LICENSE.txt for license information
++// See https://swift.org/CONTRIBUTORS.txt for the list of Swift project authors
++//
++//===----------------------------------------------------------------------===//
++
++import Glibc
++
++@available(SwiftStdlib 6.0, *)
++@frozen
++@_staticExclusiveOnly
++public struct _MutexHandle: ~Copyable {
++  @usableFromInline
++  let value: _Cell<pthread_mutex_t?>
++
++  @available(SwiftStdlib 6.0, *)
++  @_alwaysEmitIntoClient
++  @_transparent
++  public init() {
++    var mx = pthread_mutex_t(bitPattern: 0)
++    pthread_mutex_init(&mx, nil)
++    value = _Cell(mx)
++  }
++
++  @available(SwiftStdlib 6.0, *)
++  @_alwaysEmitIntoClient
++  @_transparent
++  internal borrowing func _lock() {
++    pthread_mutex_lock(value._address)
++  }
++
++  @available(SwiftStdlib 6.0, *)
++  @_alwaysEmitIntoClient
++  @_transparent
++  internal borrowing func _tryLock() -> Bool {
++    pthread_mutex_trylock(value._address) != 0
++  }
++
++  @available(SwiftStdlib 6.0, *)
++  @_alwaysEmitIntoClient
++  @_transparent
++  internal borrowing func _unlock() {
++    pthread_mutex_unlock(value._address)
++  }
++
++  @available(SwiftStdlib 6.0, *)
++  @_alwaysEmitIntoClient
++  @_transparent
++  deinit {
++    pthread_mutex_destroy(value._address)
++  }
++}
+-- 
+2.56.1
+
+
+From 1f19454bd6af4a53e16c3fcc207421af0e8c6b77 Mon Sep 17 00:00:00 2001
+From: Valeriy Van <github@w7software.com>
+Date: Tue, 28 Oct 2025 20:20:47 +0100
+Subject: [PATCH 08/10] Fix bug in internal func _tryLock in OpenBSDImpl.swift
+ (#84619)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`pthread_mutex_trylock` return `0` on success.
+
+```
+NAME
+     pthread_mutex_trylock – attempt to lock a mutex without blocking
+
+SYNOPSIS
+     #include <pthread.h>
+
+     int
+     pthread_mutex_trylock(pthread_mutex_t *mutex);
+
+DESCRIPTION
+     The pthread_mutex_trylock() function locks mutex.  If the mutex is already locked,
+     pthread_mutex_trylock() will not block waiting for the mutex, but will return an error
+     condition.
+
+RETURN VALUES
+     If successful, pthread_mutex_trylock() will return zero, otherwise an error number will
+     be returned to indicate the error.
+
+ERRORS
+     The pthread_mutex_trylock() function will fail if:
+
+     [EINVAL]           The value specified by mutex is invalid.
+
+     [EBUSY]            Mutex is already locked.
+```
+---
+ stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift b/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+index ad4de24cf28..f37e373508f 100644
+--- a/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
++++ b/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+@@ -39,7 +39,7 @@ public struct _MutexHandle: ~Copyable {
+   @_alwaysEmitIntoClient
+   @_transparent
+   internal borrowing func _tryLock() -> Bool {
+-    pthread_mutex_trylock(value._address) != 0
++    pthread_mutex_trylock(value._address) == 0
+   }
+ 
+   @available(SwiftStdlib 6.0, *)
+-- 
+2.56.1
+
+
+From 2424b39e52b6e1782f646256c855435e1b29aa12 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 26 Dec 2026 14:11:32 +0900
+Subject: [PATCH 09/10] workaround: optimization bug for Haiku port
+
+---
+ lib/SILOptimizer/Transforms/TempRValueElimination.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/lib/SILOptimizer/Transforms/TempRValueElimination.cpp b/lib/SILOptimizer/Transforms/TempRValueElimination.cpp
+index 33817d73150..3dac4a9f625 100644
+--- a/lib/SILOptimizer/Transforms/TempRValueElimination.cpp
++++ b/lib/SILOptimizer/Transforms/TempRValueElimination.cpp
+@@ -535,6 +535,10 @@ void TempRValueOptPass::tryOptimizeCopyIntoTemp(CopyAddrInst *copyInst) {
+   bool isOSSA = copyInst->getFunction()->hasOwnership();
+   
+   SILValue copySrc = copyInst->getSrc();
++#ifdef __HAIKU__
++  if (tempObj == copySrc)
++    return;
++#endif
+   assert(tempObj != copySrc && "can't initialize temporary with itself");
+ 
+   // If the source of the copyInst is taken, it must be deinitialized (via
+-- 
+2.56.1
+
+
+From b54d1acc96618898d96e547558e76c832f56b85a Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Sat, 26 Dec 2026 14:12:08 +0900
+Subject: [PATCH 10/10] Add Synchronization/Mutex for Haiku
+
+---
+ stdlib/public/Synchronization/CMakeLists.txt          | 2 ++
+ stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift | 9 +++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/stdlib/public/Synchronization/CMakeLists.txt b/stdlib/public/Synchronization/CMakeLists.txt
+index bc2dfd49e88..5d4f460cbf3 100644
+--- a/stdlib/public/Synchronization/CMakeLists.txt
++++ b/stdlib/public/Synchronization/CMakeLists.txt
+@@ -121,6 +121,8 @@ add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES
+     ${SWIFT_SYNCHRONIZATION_WINDOWS_SOURCES}
+   SWIFT_SOURCES_DEPENDS_OPENBSD
+     ${SWIFT_SYNCHRONIZATION_OPENBSD_SOURCES}
++  SWIFT_SOURCES_DEPENDS_HAIKU
++    ${SWIFT_SYNCHRONIZATION_OPENBSD_SOURCES}
+   SWIFT_SOURCES_DEPENDS_FREESTANDING
+     Mutex/MutexUnavailable.swift
+ 
+diff --git a/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift b/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+index f37e373508f..b2515d32523 100644
+--- a/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
++++ b/stdlib/public/Synchronization/Mutex/OpenBSDImpl.swift
+@@ -16,14 +16,23 @@ import Glibc
+ @frozen
+ @_staticExclusiveOnly
+ public struct _MutexHandle: ~Copyable {
++#if os(Haiku)
++  @usableFromInline
++  let value: _Cell<pthread_mutex_t>
++#else
+   @usableFromInline
+   let value: _Cell<pthread_mutex_t?>
++#endif
+ 
+   @available(SwiftStdlib 6.0, *)
+   @_alwaysEmitIntoClient
+   @_transparent
+   public init() {
++#if os(Haiku)
++    var mx = pthread_mutex_t()
++#else
+     var mx = pthread_mutex_t(bitPattern: 0)
++#endif
+     pthread_mutex_init(&mx, nil)
+     value = _Cell(mx)
+   }
+-- 
+2.56.1
+
