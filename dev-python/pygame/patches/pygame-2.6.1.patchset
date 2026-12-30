@@ -1,0 +1,291 @@
+From 2b1b2ed4ec32f88beb7d3466d61b1e018a3d1b9d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Zolt=C3=A1n=20Mizsei?= <zmizsei@extrowerk.com>
+Date: Fri, 4 Dec 2020 18:45:29 +0100
+Subject: Haiku patches
+
+(updated for pygame 2.6.1 by OscarL)
+
+diff --git a/buildconfig/Setup.SDL2.in b/buildconfig/Setup.SDL2.in
+index 817f33c..7a16185 100644
+--- a/buildconfig/Setup.SDL2.in
++++ b/buildconfig/Setup.SDL2.in
+@@ -29,8 +29,8 @@ imageext src_c/imageext.c $(SDL) $(IMAGE) $(PNG) $(JPEG) $(DEBUG)
+ font src_c/font.c $(SDL) $(FONT) $(DEBUG)
+ mixer src_c/mixer.c $(SDL) $(MIXER) $(DEBUG)
+ mixer_music src_c/music.c $(SDL) $(MIXER) $(DEBUG)
+-scrap src_c/scrap.c $(SDL) $(SCRAP) $(DEBUG)
+-pypm src_c/pypm.c $(SDL) $(PORTMIDI) $(PORTTIME) $(DEBUG)
++#scrap src_c/scrap.c $(SDL) $(SCRAP) $(DEBUG)
++#pypm src_c/pypm.c $(SDL) $(PORTMIDI) $(PORTTIME) $(DEBUG)
+ 
+ _sdl2.sdl2 src_c/_sdl2/sdl2.c $(SDL) $(DEBUG) -Isrc_c
+ _sdl2.audio src_c/_sdl2/audio.c $(SDL) $(DEBUG) -Isrc_c
+diff --git a/buildconfig/config.py b/buildconfig/config.py
+index 5ee1ed4..ca51e9a 100644
+--- a/buildconfig/config.py
++++ b/buildconfig/config.py
+@@ -175,6 +175,10 @@ Only SDL2 is supported now.""")
+         except ImportError:
+             import buildconfig.config_conan as CFG
+ 
++    elif sys.platform[:5] == 'haiku':
++        print_('Using Haiku configuration...\n')
++        import buildconfig.config_haiku as CFG
++
+     elif sys.platform == 'win32':
+         if sys.version_info >= (3, 8) and is_msys2():
+             print_('Using WINDOWS MSYS2 configuration...\n')
+diff --git a/buildconfig/config_haiku.py b/buildconfig/config_haiku.py
+new file mode 100644
+index 0000000..92d033d
+--- /dev/null
++++ b/buildconfig/config_haiku.py
+@@ -0,0 +1,221 @@
++"""Config on Haiku"""
++
++import os, sys
++from glob import glob
++import platform
++import logging
++from sysconfig import get_path
++
++configcommand = os.environ.get('SDL_CONFIG', 'sdl-config',)
++configcommand = configcommand + ' --version --cflags --libs'
++
++if os.environ.get('PYGAME_EXTRA_BASE', ''):
++    extrabases = os.environ['PYGAME_EXTRA_BASE'].split(':')
++else:
++    extrabases = []
++
++if os.environ.get('LOCALBASE', ''):
++    extrabases.append(os.environ['LOCALBASE'])
++
++
++class DependencyProg:
++    def __init__(self, name, envname, exename, minver, defaultlibs, version_flag="--version"):
++        self.name = name
++        command = os.environ.get(envname, exename)
++        self.lib_dir = ''
++        self.inc_dir = ''
++        self.libs = []
++        self.cflags = ''
++        try:
++            # freetype-config for freetype2 version 2.3.7 on Debian lenny
++            # does not recognize multiple command line options. So execute
++            # 'command' separately for each option.
++            config = (os.popen(command + ' ' + version_flag).readlines() +
++                      os.popen(command + ' --cflags').readlines() +
++                      os.popen(command + ' --libs').readlines())
++            if not config or len(config) < 3:
++                raise ValueError(f'Unexpected output from "{command}"')
++            flags = ' '.join(config[1:]).split()
++
++            # remove this GNU_SOURCE if there... since python has it already,
++            #   it causes a warning.
++            if '-D_GNU_SOURCE=1' in flags:
++                flags.remove('-D_GNU_SOURCE=1')
++            self.ver = config[0].strip()
++            if minver and self.ver < minver:
++                err= f'WARNING: requires {self.name} version {self.ver} ({minver} found)'
++                raise ValueError(err)
++            self.found = 1
++            self.cflags = ''
++            for f in flags:
++                if f[:2] in ('-l', '-D', '-I', '-L'):
++                    self.cflags += f + ' '
++                elif f[:3] == '-Wl':
++                    self.cflags += '-Xlinker ' + f + ' '
++        except (ValueError, TypeError):
++            print(f'WARNING: "{command}" failed!')
++            self.found = 0
++            self.ver = '0'
++            self.libs = defaultlibs
++
++    def configure(self, incdirs, libdir):
++        if self.found:
++            print(self.name + '        '[len(self.name):] + ': found ' + self.ver)
++            self.found = 1
++        else:
++            print(self.name + '        '[len(self.name):] + ': not found')
++
++class Dependency:
++    def __init__(self, name, checkhead, checklib, libs):
++        self.name = name
++        self.inc_dir = None
++        self.lib_dir = None
++        self.libs = libs
++        self.found = 0
++        self.checklib = checklib
++        self.checkhead = checkhead
++        self.cflags = ''
++
++    def configure(self, incdirs, libdirs):
++        incname = self.checkhead
++        libnames = self.checklib, self.name.lower()
++
++        if incname:
++            for dir in incdirs:
++                path = os.path.join(dir, incname)
++                if os.path.isfile(path):
++                    self.inc_dir = dir
++
++        for dir in libdirs:
++            for name in libnames:
++                path = os.path.join(dir, name)
++                if any(map(os.path.isfile, glob(path+'*'))):
++                    self.lib_dir = dir
++
++        if (incname and self.lib_dir and self.inc_dir) or (not incname and self.lib_dir):
++            print(self.name + '        '[len(self.name):] + ': found')
++            self.found = 1
++        else:
++            print(self.name + '        '[len(self.name):] + ': not found')
++            print(self.name, self.checkhead, self.checklib, incdirs, libdirs)
++
++
++class DependencyPython:
++    def __init__(self, name, module, header):
++        self.name = name
++        self.lib_dir = ''
++        self.inc_dir = ''
++        self.libs = []
++        self.cflags = ''
++        self.found = 0
++        self.ver = '0'
++        self.module = module
++        self.header = header
++
++    def configure(self, incdirs, libdirs):
++        self.found = 1
++        if self.module:
++            try:
++                self.ver = __import__(self.module).__version__
++            except ImportError:
++                self.found = 0
++        if self.found and self.header:
++            fullpath = os.path.join(get_path('include'), self.header)
++            if not os.path.isfile(fullpath):
++                self.found = 0
++            else:
++                self.inc_dir = os.path.split(fullpath)[0]
++        if self.found:
++            print(self.name + '        '[len(self.name):] + ': found', self.ver)
++        else:
++            print(self.name + '        '[len(self.name):] + ': not found')
++
++sdl_lib_name = 'SDL'
++
++def main(auto_config=False):
++    global origincdirs, origlibdirs
++
++    #these get prefixes with the $LOCALBASE
++    origincdirs = ['/headers/x86/', '/headers/', '/headers/x86/SDL2/', '/headers/SDL2/']
++    origlibdirs = ['/develop/lib/x86/','develop/lib/','/lib/x86/', '/lib/']
++
++    if 'ORIGLIBDIRS' in os.environ and os.environ['ORIGLIBDIRS'] != "":
++        origlibdirs = os.environ['ORIGLIBDIRS'].split(":")
++
++    print('\nHunting dependencies...')
++
++    def find_freetype():
++        """ modern freetype uses pkg-config. However, some older systems don't have that.
++        """
++        pkg_config = DependencyProg(
++            'FREETYPE', 'FREETYPE_CONFIG', 'pkg-config freetype2', '2.0',
++            ['freetype2'], '--modversion'
++        )
++        if pkg_config.found:
++            return pkg_config
++
++        freetype_config = DependencyProg(
++            'FREETYPE', 'FREETYPE_CONFIG', 'freetype-config', '2.0',
++            ['freetype'], '--ftversion'
++        )
++        if freetype_config.found:
++            return freetype_config
++        return pkg_config
++
++    DEPS = [
++        DependencyProg('SDL', 'SDL_CONFIG', 'sdl2-config', '2.0', ['sdl']),
++        Dependency('FONT', 'SDL_ttf.h', 'libSDL2_ttf.so', ['SDL2_ttf']),
++        Dependency('IMAGE', 'SDL_image.h', 'libSDL2_image.so', ['SDL2_image']),
++        Dependency('MIXER', 'SDL_mixer.h', 'libSDL2_mixer.so', ['SDL2_mixer']),
++        #Dependency('GFX', 'SDL_gfxPrimitives.h', 'libSDL2_gfx.so', ['SDL2_gfx']),
++    ]
++    DEPS.extend([
++        Dependency('PNG', 'png.h', 'libpng', ['png']),
++        Dependency('JPEG', 'jpeglib.h', 'libjpeg', ['jpeg']),
++        #Dependency('SCRAP', '', 'libX11', ['X11']),
++        #Dependency('GFX', 'SDL_gfxPrimitives.h', 'libSDL_gfx.so', ['SDL_gfx']),
++    ])
++
++    DEPS.append(find_freetype())
++
++    if not DEPS[0].found:
++        raise RuntimeError('Unable to run "sdl-config". Please make sure a development version of SDL is installed.')
++
++    incdirs = []
++    libdirs = []
++    for extrabase in extrabases:
++        incdirs += [extrabase + d for d in origincdirs]
++        libdirs += [extrabase + d for d in origlibdirs]
++
++    incdirs += ["/boot/system/develop" + d for d in origincdirs]
++    libdirs += ["/boot/system/" + d for d in origlibdirs]
++
++    for arg in DEPS[0].cflags.split():
++        if arg[:2] == '-I':
++            incdirs.append(arg[2:])
++        elif arg[:2] == '-L':
++            libdirs.append(arg[2:])
++    for d in DEPS:
++        d.configure(incdirs, libdirs)
++
++    for d in DEPS[1:]:
++        if not d.found:
++            if auto_config:
++                logging.info(
++                    "Some pygame dependencies were not found.")
++            else:
++                logging.warning(
++                    "Some pygame dependencies were not found. "
++                    "Pygame can still compile and install, but games that "
++                    "depend on those missing dependencies will not run. "
++                    "Use -auto to continue building without all dependencies. "
++                )
++                raise SystemExit("Missing dependencies")
++            break
++
++    return DEPS
++
++
++if __name__ == '__main__':
++    print ("""This is the configuration subscript for Haiku.
++Please run "config.py" for full configuration.""")
+-- 
+2.56.0
+
+
+From 78f17e8f75b7596fbbeac0f1b46211725b51a8e1 Mon Sep 17 00:00:00 2001
+From: Oscar Lesta <oscar.lesta@gmail.com>
+Date: Mon, 7 Dec 2026 06:55:21 -0300
+Subject: Quick change to enable toggle_fullscreen() on Haiku.
+
+Previous pygame (2.0.0) used SDL1, and apparently not chocking here,
+despite our SDL1 not actually filling in the subsystem field of SDL_SysWMinfo.
+
+diff --git a/src_c/display.c b/src_c/display.c
+index ce38c17..7ef6e18 100644
+--- a/src_c/display.c
++++ b/src_c/display.c
+@@ -2136,6 +2136,7 @@ pg_toggle_fullscreen(PyObject *self, PyObject *_null)
+         case SDL_SYSWM_X11:
+         case SDL_SYSWM_COCOA:
+         case SDL_SYSWM_WAYLAND:
++        case SDL_SYSWM_HAIKU:
+             break;
+ 
+             // These probably have fullscreen/windowed, but not tested yet.
+-- 
+2.56.0
+

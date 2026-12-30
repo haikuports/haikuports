@@ -1,0 +1,207 @@
+From e22ce1c8032f3a1b9fe25d865e3d832860599ac1 Mon Sep 17 00:00:00 2001
+From: Gerasim Troeglazov <3dEyes@gmail.com>
+Date: Tue, 17 May 2022 21:28:27 +1000
+Subject: Add OpenWith handler for Haiku
+
+
+diff --git a/src/gui/openurljob.cpp b/src/gui/openurljob.cpp
+index e72a0ae..158e7f1 100644
+--- a/src/gui/openurljob.cpp
++++ b/src/gui/openurljob.cpp
+@@ -186,7 +186,7 @@ void KIO::OpenUrlJob::start()
+         emitResult();
+     };
+ 
+-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
++#if defined(Q_OS_WIN) || defined(Q_OS_MACOS) || defined(Q_OS_HAIKU)
+     if (d->m_externalBrowserEnabled) {
+         // For Windows and MacOS, the mimetypes handling is different, so use QDesktopServices
+         qtOpenUrl();
+diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
+index 8440f2a..c03793c 100644
+--- a/src/widgets/CMakeLists.txt
++++ b/src/widgets/CMakeLists.txt
+@@ -138,6 +138,10 @@ if(ACL_FOUND)
+     target_link_libraries(KF6KIOWidgets PRIVATE ${ACL_LIBS})
+ endif()
+ 
++if(HAIKU)
++    target_link_libraries(KF6KIOWidgets PRIVATE be tracker)
++endif()
++
+ # Headers not prefixed with KIO/
+ ecm_generate_headers(KIOWidgets_CamelCase_HEADERS
+   HEADER_NAMES
+diff --git a/src/widgets/widgetsopenwithhandler.cpp b/src/widgets/widgetsopenwithhandler.cpp
+index 8133c2e..f8c853a 100644
+--- a/src/widgets/widgetsopenwithhandler.cpp
++++ b/src/widgets/widgetsopenwithhandler.cpp
+@@ -20,6 +20,10 @@
+ #include "widgetsopenwithhandler_win.cpp" // displayNativeOpenWithDialog
+ #endif
+ 
++#ifdef Q_OS_HAIKU
++#include "widgetsopenwithhandler_haiku.cpp"
++#endif
++
+ KIO::WidgetsOpenWithHandler::WidgetsOpenWithHandler(QObject *parent)
+     : KIO::OpenWithHandlerInterface(parent)
+ {
+@@ -48,7 +52,7 @@ void KIO::WidgetsOpenWithHandler::promptUserForApplication(KJob *job, const QLis
+         parentWidget = qApp->activeWindow();
+     }
+ 
+-#ifdef Q_OS_WIN
++#if defined(Q_OS_WIN) || defined(Q_OS_HAIKU)
+     KConfigGroup cfgGroup(KSharedConfig::openConfig(), QStringLiteral("KOpenWithDialog Settings"));
+     if (cfgGroup.readEntry("Native", true)) {
+         // Implemented in applicationlauncherjob_win.cpp
+diff --git a/src/widgets/widgetsopenwithhandler_haiku.cpp b/src/widgets/widgetsopenwithhandler_haiku.cpp
+new file mode 100644
+index 0000000..9614b87
+--- /dev/null
++++ b/src/widgets/widgetsopenwithhandler_haiku.cpp
+@@ -0,0 +1,38 @@
++/*
++    This file is part of the KDE libraries
++    SPDX-FileCopyrightText: 2022 Gerasim Troeglazov <3dEyes@gmail.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include <QDir>
++#include <QWidget>
++
++#include <InterfaceKit.h>
++#include <StorageKit.h>
++#include <SupportKit.h>
++#include <MimeType.h>
++#include <Roster.h>
++
++static bool displayNativeOpenWithDialog(const QList<QUrl> &lst, QWidget *window)
++{
++	BMessenger trackerMessenger("application/x-vnd.Be-TRAK");
++	if (trackerMessenger.IsValid()) {
++		BMessage openCommand(B_REFS_RECEIVED);
++    	for (const QUrl &url : lst) {
++    		if (!url.isLocalFile())
++    			return false;
++        	QString filepath = QDir::toNativeSeparators(url.toLocalFile());
++        	BEntry fileEntry(filepath.toUtf8().data());
++			entry_ref fileRef;
++			if (fileEntry.GetRef(&fileRef) == B_OK) {
++				update_mime_info(filepath.toUtf8().data(), false, true, false);
++				openCommand.AddRef("refs", &fileRef);
++			}
++    	}
++		openCommand.AddInt32("launchUsingSelector", 0);
++		if (trackerMessenger.SendMessage(&openCommand) == B_OK)
++			return true;
++	}
++    return false;
++}
+-- 
+2.56.0
+
+
+From 32ee5bf6a18e94e4e1a11f7663cc6a82cef12a84 Mon Sep 17 00:00:00 2001
+From: Gerasim Troeglazov <3dEyes@gmail.com>
+Date: Sun, 25 Feb 2024 23:14:26 +1000
+Subject: Fix build
+
+
+diff --git a/src/kioworkers/file/file_unix.cpp b/src/kioworkers/file/file_unix.cpp
+index 37c6abb..cd990e5 100644
+--- a/src/kioworkers/file/file_unix.cpp
++++ b/src/kioworkers/file/file_unix.cpp
+@@ -59,6 +59,15 @@
+ #include <sys/extattr.h>
+ #endif
+ 
++#ifdef Q_OS_HAIKU
++#undef HAVE_DIRENT_D_TYPE
++#define HAVE_DIRENT_D_TYPE 0
++#undef HAVE_SYS_XATTR_H
++#define HAVE_SYS_XATTR_H 0
++#undef HAVE_SYS_EXTATTR_H
++#define HAVE_SYS_EXTATTR_H 0
++#endif
++
+ using namespace KIO;
+ 
+ static bool same_inode(const QT_STATBUF &src, const QT_STATBUF &dest)
+-- 
+2.56.0
+
+
+From 32b18fc4b820ffb95c50e5484ddf0b4a945b1aab Mon Sep 17 00:00:00 2001
+From: Gerasim Troeglazov <3dEyes@gmail.com>
+Date: Sun, 10 Mar 2024 15:28:06 +1000
+Subject: Disable threads kio_file support for now. It's totally broken on
+ OpenBSD and Haiku (https://bugs.kde.org/show_bug.cgi?id=463796)
+
+
+diff --git a/src/core/worker.cpp b/src/core/worker.cpp
+index 88d14a8..08c14cf 100644
+--- a/src/core/worker.cpp
++++ b/src/core/worker.cpp
+@@ -470,7 +470,7 @@ Worker *Worker::createWorker(const QString &protocol, const QUrl &url, int &erro
+     const auto useThreads = []() {
+         return qgetenv("KIO_ENABLE_WORKER_THREADS") != "0";
+     };
+-    static bool bUseThreads = useThreads();
++    static bool bUseThreads = false;
+ 
+     // Threads have performance benefits, but degrade robustness
+     // (a worker crashing kills the app). So let's only enable the feature for kio_file, for now.
+-- 
+2.56.0
+
+
+From 099aaffd9521b841bfd741825210b04e23d287b8 Mon Sep 17 00:00:00 2001
+From: Luc Schrijvers <begasus@gmail.com>
+Date: Wed, 16 Sep 2026 15:46:20 +0200
+Subject: Further fixes for d_type
+
+
+diff --git a/src/kioworkers/file/file_unix.cpp b/src/kioworkers/file/file_unix.cpp
+index cd990e5..9fa2040 100644
+--- a/src/kioworkers/file/file_unix.cpp
++++ b/src/kioworkers/file/file_unix.cpp
+@@ -68,6 +68,21 @@
+ #define HAVE_SYS_EXTATTR_H 0
+ #endif
+ 
++#if !(HAVE_DIRENT_D_TYPE)
++#ifndef DT_UNKNOWN
++#define DT_UNKNOWN 0
++#endif
++#ifndef DT_DIR
++#define DT_DIR     4
++#endif
++#ifndef DT_REG
++#define DT_REG     8
++#endif
++#ifndef DT_LNK
++#define DT_LNK     10
++#endif
++#endif
++
+ using namespace KIO;
+ 
+ static bool same_inode(const QT_STATBUF &src, const QT_STATBUF &dest)
+@@ -700,7 +715,11 @@ WorkerResult FileProtocol::deleteUnder(int dfd, KIO::filesize_t &removed)
+             }
+             const QByteArrayView name(entry->d_name);
+             if (name != "." && name != "..") {
++#if HAVE_DIRENT_D_TYPE
+                 entries.append({QByteArray(entry->d_name), entry->d_type});
++#else
++                entries.append({QByteArray(entry->d_name), DT_UNKNOWN});
++#endif
+             }
+         }
+ 
+-- 
+2.56.0
+

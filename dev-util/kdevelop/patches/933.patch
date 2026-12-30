@@ -1,0 +1,454 @@
+From f2b2ee3c712077d1114fbb1964fce958b431c459 Mon Sep 17 00:00:00 2001
+From: Luc Schrijvers <begasus@gmail.com>
+Date: Sun, 13 Sep 2026 18:08:13 +0200
+Subject: [PATCH] Make StandardDocumentationView functionality optional
+
+Replicate the constructor and destructor definitions at begin of the
+source, so the empty implementation does not need
+StandardDocumentationViewPrivate::init() or do any connections. Group
+the common methods to middle of the source. Replicate stub method
+definitions at end, so the Q_UNUSED() macro can be omited by leaving out
+the parameter names.
+
+It would be nicer if the empty implementation could be seperated into
+its own source, but AutoMoc does not handle the source file being named
+differently than the header.
+
+Co-authored-by: Justus Ranvier justus@opentransactions.org
+Co-authored-by: Andreas Sturmlechner <andreas.sturmlechner@gmail.com>
+Co-authored-by: Jarmo Tiitto <jarmo.tiitto@gmail.com>
+
+BUG: 429358
+FIXED-IN: 6.8.270400
+---
+ CMakeLists.txt                                |  10 +
+ config-kdevelop.h.cmake                       |   2 +
+ kdevplatform/KDevPlatformConfig.cmake.in      |   4 +-
+ kdevplatform/documentation/CMakeLists.txt     |  12 +-
+ .../standarddocumentationview.cpp             | 207 +++++++++++++-----
+ plugins/qthelp/qthelpdocumentation.cpp        |   9 +
+ 6 files changed, 177 insertions(+), 67 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3e1c8fea31..2df99b783d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,6 +67,7 @@ include(ECMGenerateHeaders)
+ include(ECMQtDeclareLoggingCategory)
+ include(ECMDeprecationSettings)
+ include(GenerateExportHeader)
++include(CMakeDependentOption)
+ include(CMakePackageConfigHelpers)
+ include(FeatureSummary)
+ include(WriteBasicConfigVersionFile)
+@@ -118,6 +119,15 @@ if(BUILD_DOC)
+     )
+ endif()
+ 
++cmake_dependent_option(BUILD_DOC_VIEWER "Build integrated documentation viewer" ON "UNIX;NOT HAIKU" OFF)
++if(BUILD_DOC_VIEWER)
++    find_package(Qt6WebEngineWidgets CONFIG)
++    set_package_properties(Qt6WebEngineWidgets PROPERTIES
++        PURPOSE "QtWebEngine, for integrated documentation"
++        URL "https://qt.io/"
++        TYPE REQUIRED)
++endif()
++
+ set(HAVE_KSYSGUARD FALSE)
+ find_package(KSysGuard CONFIG QUIET)
+ set_package_properties(KSysGuard PROPERTIES
+diff --git a/config-kdevelop.h.cmake b/config-kdevelop.h.cmake
+index 28b8465b11..cd5d425405 100644
+--- a/config-kdevelop.h.cmake
++++ b/config-kdevelop.h.cmake
+@@ -7,4 +7,6 @@
+ 
+ #cmakedefine01 HAVE_KSYSGUARD
+ 
++#cmakedefine01 BUILD_DOC_VIEWER
++
+ #endif // CONFIG_KDEVELOP_H
+diff --git a/kdevplatform/KDevPlatformConfig.cmake.in b/kdevplatform/KDevPlatformConfig.cmake.in
+index 55e831bf85..71c7097bfa 100644
+--- a/kdevplatform/KDevPlatformConfig.cmake.in
++++ b/kdevplatform/KDevPlatformConfig.cmake.in
+@@ -12,6 +12,8 @@ find_dependency(KF6TextEditor "@KF_MIN_VERSION@")
+ find_dependency(KF6ThreadWeaver "@KF_MIN_VERSION@")
+ 
+ find_dependency(Qt6Core5Compat "@QT_MIN_VERSION@")
+-find_dependency(Qt6WebEngineWidgets "@QT_MIN_VERSION@") # for libKDevPlatformDocumentation
++if(@BUILD_DOC_VIEWER@)
++  find_dependency(Qt6WebEngineWidgets "@QT_MIN_VERSION@") # for libKDevPlatformDocumentation
++endif()
+ 
+ include("${CMAKE_CURRENT_LIST_DIR}/KDevPlatformTargets.cmake")
+diff --git a/kdevplatform/documentation/CMakeLists.txt b/kdevplatform/documentation/CMakeLists.txt
+index 74759ffd50..1a81df9402 100644
+--- a/kdevplatform/documentation/CMakeLists.txt
++++ b/kdevplatform/documentation/CMakeLists.txt
+@@ -1,11 +1,5 @@
+ add_definitions(-DTRANSLATION_DOMAIN=\"kdevplatform\")
+ 
+-find_package(Qt6WebEngineWidgets CONFIG)
+-set_package_properties(Qt6WebEngineWidgets PROPERTIES
+-    PURPOSE "QtWebEngine, for integrated documentation"
+-    URL "https://qt.io/"
+-    TYPE REQUIRED)
+-
+ set(KDevPlatformDocumentation_LIB_SRCS
+     standarddocumentationview.cpp
+     documentationfindwidget.cpp
+@@ -23,10 +17,14 @@ kdevplatform_add_library(KDevPlatformDocumentation SOURCES ${KDevPlatformDocumen
+ target_link_libraries(KDevPlatformDocumentation
+ PUBLIC
+     KDev::Interfaces
+-    Qt::WebEngineWidgets
+ PRIVATE
+     KDev::Util
+ )
++if(BUILD_DOC_VIEWER)
++    target_link_libraries(KDevPlatformDocumentation PUBLIC Qt::WebEngineWidgets)
++else()
++    message(WARNING "Integrated documentation viewer will not function without QtWebEngine")
++endif()
+ 
+ install(FILES
+     documentationfindwidget.h
+diff --git a/kdevplatform/documentation/standarddocumentationview.cpp b/kdevplatform/documentation/standarddocumentationview.cpp
+index 969eb65cc3..bfbd5f4cf0 100644
+--- a/kdevplatform/documentation/standarddocumentationview.cpp
++++ b/kdevplatform/documentation/standarddocumentationview.cpp
+@@ -5,6 +5,7 @@
+     SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+ 
++#include "config-kdevelop.h"
+ #include "standarddocumentationview.h"
+ #include "documentationfindwidget.h"
+ #include "debug.h"
+@@ -21,16 +22,21 @@
+ #include <QMenu>
+ #include <QUrl>
+ #include <QFile>
++#if BUILD_DOC_VIEWER
+ #include <QWebEngineView>
+ #include <QWebEnginePage>
+ #include <QWebEngineUrlScheme>
+ #include <QWebEngineProfile>
+ #include <QWebEngineScript>
+ #include <QWebEngineScriptCollection>
++#endif
+ 
+ using namespace KDevelop;
+ 
++#if BUILD_DOC_VIEWER
++
+ namespace {
++
+ auto qtHelpSchemeName() { return QByteArrayLiteral("qthelp"); }
+ 
+ class StandardDocumentationPage : public QWebEnginePage
+@@ -140,49 +146,37 @@ KDevelop::StandardDocumentationView::~StandardDocumentationView()
+     disconnect(d->m_view, nullptr, this, nullptr);
+ }
+ 
+-void StandardDocumentationView::search ( const QString& text, DocumentationFindWidget::FindOptions options )
+-{
+-    Q_D(StandardDocumentationView);
+-
+-    QWebEnginePage::FindFlags ff = {};
+-    if(options & DocumentationFindWidget::Previous)
+-        ff |= QWebEnginePage::FindBackward;
+-
+-    if(options & DocumentationFindWidget::MatchCase)
+-        ff |= QWebEnginePage::FindCaseSensitively;
++#else
+ 
+-    d->m_view->page()->findText(text, ff);
++void StandardDocumentationView::registerCustomUrlSchemes()
++{
+ }
+ 
+-void StandardDocumentationView::searchIncremental(const QString& text, DocumentationFindWidget::FindOptions options)
++class KDevelop::StandardDocumentationViewPrivate
+ {
+-    Q_D(StandardDocumentationView);
+-
+-    QWebEnginePage::FindFlags findFlags;
++public:
++    ZoomController* m_zoomController = nullptr;
++    IDocumentation::Ptr m_doc;
+ 
+-    if (options & DocumentationFindWidget::MatchCase)
+-        findFlags |= QWebEnginePage::FindCaseSensitively;
++    ~StandardDocumentationViewPrivate()
++    {
++    }
++};
+ 
+-    // calling with changed text with added or removed chars at end will result in current
+-    // selection kept, if also matching new text
+-    // behaviour on changed case sensitivity though is advancing to next match even if current
+-    // would be still matching. as there is no control about currently shown match, nothing
+-    // we can do about it. thankfully case sensitivity does not happen too often, so should
+-    // not be too grave UX
+-    // at least with webengine 5.9.1 there is a bug when switching from no-casesensitivy to
+-    // casesensitivity, that global matches are not updated and the ones with non-matching casing
+-    // still active. no workaround so far.
+-    d->m_view->page()->findText(text, findFlags);
++StandardDocumentationView::StandardDocumentationView(DocumentationFindWidget* findWidget, QWidget* parent)
++    : QWidget(parent)
++    , d_ptr(new StandardDocumentationViewPrivate)
++{
++    findWidget->setEnabled(true);
++    // The stub search(), searchIncremental() and finishSearch() are not connected to.
+ }
+ 
+-void StandardDocumentationView::finishSearch()
++KDevelop::StandardDocumentationView::~StandardDocumentationView()
+ {
+-    Q_D(StandardDocumentationView);
+-
+-    // passing empty string to reset search, as told in API docs
+-    d->m_view->page()->findText(QString());
+ }
+ 
++#endif
++
+ void StandardDocumentationView::initZoom(const QString& configSubGroup)
+ {
+     Q_D(StandardDocumentationView);
+@@ -232,6 +226,83 @@ void KDevelop::StandardDocumentationView::setOverrideCssFile(const QString& cssF
+     setOverrideCssCode(cssCode);
+ }
+ 
++void StandardDocumentationView::contextMenuEvent(QContextMenuEvent* event)
++{
++    auto menu = createStandardContextMenu();
++    if (!menu) {
++        return;
++    }
++
++    menu->setAttribute(Qt::WA_DeleteOnClose);
++    menu->popup(event->globalPos());
++}
++
++void StandardDocumentationView::keyReleaseEvent(QKeyEvent* event)
++{
++    // Handle keyReleaseEvent instead of the usual keyPressEvent as a workaround
++    // for the conflicting reset font size Ctrl+0 shortcut added into KTextEditor
++    // in version 5.60. This new global shortcut prevents the Qt::Key_0 part of the
++    // shortcut from reaching KeyPress events, but it doesn't affect KeyRelease events.
++    // The end result is that Ctrl+0 always resets font size in the text editor
++    // because its shortcut is global. In addition, Ctrl+0 resets zoom factor in
++    // the current documentation provider if Documentation tool view has focus.
++    // Unfortunately there is no way to reset documentation zoom factor without
++    // simultaneously resetting font size in the text editor.
++    // An alternative workaround - creating one more Ctrl+0 shortcut -
++    // inevitably leads to conflicts with the KTextEditor's global shortcut.
++    Q_D(StandardDocumentationView);
++
++    if (d->m_zoomController && d->m_zoomController->handleKeyPressEvent(event)) {
++        return;
++    }
++    QWidget::keyReleaseEvent(event);
++}
++
++#if BUILD_DOC_VIEWER
++
++void StandardDocumentationView::search(const QString& text, DocumentationFindWidget::FindOptions options)
++{
++    Q_D(StandardDocumentationView);
++
++    QWebEnginePage::FindFlags ff = {};
++    if (options & DocumentationFindWidget::Previous)
++        ff |= QWebEnginePage::FindBackward;
++
++    if (options & DocumentationFindWidget::MatchCase)
++        ff |= QWebEnginePage::FindCaseSensitively;
++
++    d->m_view->page()->findText(text, ff);
++}
++
++void StandardDocumentationView::searchIncremental(const QString& text, DocumentationFindWidget::FindOptions options)
++{
++    Q_D(StandardDocumentationView);
++
++    QWebEnginePage::FindFlags findFlags;
++
++    if (options & DocumentationFindWidget::MatchCase)
++        findFlags |= QWebEnginePage::FindCaseSensitively;
++
++    // calling with changed text with added or removed chars at end will result in current
++    // selection kept, if also matching new text
++    // behaviour on changed case sensitivity though is advancing to next match even if current
++    // would be still matching. as there is no control about currently shown match, nothing
++    // we can do about it. thankfully case sensitivity does not happen too often, so should
++    // not be too grave UX
++    // at least with webengine 5.9.1 there is a bug when switching from no-casesensitivy to
++    // casesensitivity, that global matches are not updated and the ones with non-matching casing
++    // still active. no workaround so far.
++    d->m_view->page()->findText(text, findFlags);
++}
++
++void StandardDocumentationView::finishSearch()
++{
++    Q_D(StandardDocumentationView);
++
++    // passing empty string to reset search, as told in API docs
++    d->m_view->page()->findText(QString());
++}
++
+ void StandardDocumentationView::setOverrideCssCode(const QByteArray& cssCode)
+ {
+     Q_D(StandardDocumentationView);
+@@ -364,44 +435,62 @@ bool StandardDocumentationView::eventFilter(QObject* object, QEvent* event)
+     return QWidget::eventFilter(object, event);
+ }
+ 
+-void StandardDocumentationView::contextMenuEvent(QContextMenuEvent* event)
++void StandardDocumentationView::updateZoomFactor(double zoomFactor)
+ {
+-    auto menu = createStandardContextMenu();
+-    if (!menu) {
+-        return;
+-    }
++    Q_D(StandardDocumentationView);
+ 
+-    menu->setAttribute(Qt::WA_DeleteOnClose);
+-    menu->popup(event->globalPos());
++    d->m_view->setZoomFactor(zoomFactor);
+ }
+ 
+-void StandardDocumentationView::updateZoomFactor(double zoomFactor)
++#else
++
++void StandardDocumentationView::search(const QString&, DocumentationFindWidget::FindOptions)
+ {
+-    Q_D(StandardDocumentationView);
++}
+ 
+-    d->m_view->setZoomFactor(zoomFactor);
++void StandardDocumentationView::searchIncremental(const QString&, DocumentationFindWidget::FindOptions)
++{
+ }
+ 
+-void StandardDocumentationView::keyReleaseEvent(QKeyEvent* event)
++void StandardDocumentationView::finishSearch()
+ {
+-    // Handle keyReleaseEvent instead of the usual keyPressEvent as a workaround
+-    // for the conflicting reset font size Ctrl+0 shortcut added into KTextEditor
+-    // in version 5.60. This new global shortcut prevents the Qt::Key_0 part of the
+-    // shortcut from reaching KeyPress events, but it doesn't affect KeyRelease events.
+-    // The end result is that Ctrl+0 always resets font size in the text editor
+-    // because its shortcut is global. In addition, Ctrl+0 resets zoom factor in
+-    // the current documentation provider if Documentation tool view has focus.
+-    // Unfortunately there is no way to reset documentation zoom factor without
+-    // simultaneously resetting font size in the text editor.
+-    // An alternative workaround - creating one more Ctrl+0 shortcut -
+-    // inevitably leads to conflicts with the KTextEditor's global shortcut.
+-    Q_D(StandardDocumentationView);
++}
+ 
+-    if (d->m_zoomController && d->m_zoomController->handleKeyPressEvent(event)) {
+-        return;
+-    }
+-    QWidget::keyReleaseEvent(event);
++void StandardDocumentationView::setOverrideCssCode(const QByteArray&)
++{
+ }
+ 
++void KDevelop::StandardDocumentationView::load(const QUrl&)
++{
++}
++
++void KDevelop::StandardDocumentationView::setHtml(const QString&)
++{
++}
++
++void KDevelop::StandardDocumentationView::installUrlSchemeHandler(const QByteArray&, QWebEngineUrlSchemeHandler*)
++{
++}
++
++void KDevelop::StandardDocumentationView::setDelegateLinks(bool)
++{
++}
++
++QMenu* StandardDocumentationView::createStandardContextMenu()
++{
++    return nullptr;
++}
++
++bool StandardDocumentationView::eventFilter(QObject*, QEvent*)
++{
++    return false;
++}
++
++void StandardDocumentationView::updateZoomFactor(double)
++{
++}
++
++#endif
++
+ #include "standarddocumentationview.moc"
+ #include "moc_standarddocumentationview.cpp"
+diff --git a/plugins/qthelp/qthelpdocumentation.cpp b/plugins/qthelp/qthelpdocumentation.cpp
+index 080c35dc4b..fcd76297cf 100644
+--- a/plugins/qthelp/qthelpdocumentation.cpp
++++ b/plugins/qthelp/qthelpdocumentation.cpp
+@@ -6,6 +6,7 @@
+     SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+ 
++#include "config-kdevelop.h"
+ #include "qthelpdocumentation.h"
+ 
+ #include <QBuffer>
+@@ -20,8 +21,10 @@
+ #include <QRegularExpression>
+ #include <QActionGroup>
+ #include <QThread>
++#if BUILD_DOC_VIEWER
+ #include <QWebEngineUrlRequestJob>
+ #include <QWebEngineUrlSchemeHandler>
++#endif
+ 
+ #include <KLocalizedString>
+ 
+@@ -332,6 +335,7 @@ QString QtHelpDocumentation::description() const
+ 
+ namespace {
+ 
++#if BUILD_DOC_VIEWER
+ class QtHelpSchemeHandler : public QWebEngineUrlSchemeHandler
+ {
+     Q_OBJECT
+@@ -375,6 +379,7 @@ public:
+ private:
+     const QtHelpProviderAbstract* const m_provider;
+ };
++#endif
+ 
+ } // unnamed namespace
+ 
+@@ -385,6 +390,7 @@ QWidget* QtHelpDocumentation::documentationWidget(DocumentationFindWidget* findW
+     } else {
+         auto* view = new StandardDocumentationView(findWidget, parent);
+         view->initZoom(m_provider->name());
++#if BUILD_DOC_VIEWER
+         view->setDelegateLinks(true);
+         view->installUrlSchemeHandler(QByteArrayLiteral("qthelp"), new QtHelpSchemeHandler(m_provider, this));
+         view->setContextMenuPolicy(Qt::CustomContextMenu);
+@@ -393,6 +399,9 @@ QWidget* QtHelpDocumentation::documentationWidget(DocumentationFindWidget* findW
+ 
+         view->load(currentUrl());
+         return view;
++#else
++        return new QLabel(i18n("KDevelop was built without the documentation viewer"), parent);
++#endif
+     }
+ }
+ 
+-- 
+GitLab
+
