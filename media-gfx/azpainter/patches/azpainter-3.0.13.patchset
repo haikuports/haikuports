@@ -1,0 +1,296 @@
+From 103a02e1bbe3ecbc51f19f8cce0cb3b05af5fc54 Mon Sep 17 00:00:00 2001
+From: Gerasim Troeglazov <3dEyes@gmail.com>
+Date: Fri, 1 Jan 2027 20:46:30 +0100
+Subject: [PATCH] Fix for Haiku
+
+---
+
+diff --git a/build.ninja.in b/build.ninja.in
+index 72aaf4e..d67d1c3 100644
+--- a/build.ninja.in
++++ b/build.ninja.in
+@@ -2,8 +2,8 @@
+ ninja_required_version = 1.3
+ 
+ ccomp = @CC@
+-cflags = @CFLAGS@ -pthread -I../mlk/include  -I. -DHAVE_CONFIG_H
+-ldflags = @LDFLAGS@ -pthread
++cflags = @CFLAGS@ -I../mlk/include  -I. -DHAVE_CONFIG_H
++ldflags = @LDFLAGS@
+ libs = @LIBS@ -lm
+ 
+ rule cc
+diff --git a/config.h.in b/config.h.in
+index 9250431..572b962 100644
+--- a/config.h.in
++++ b/config.h.in
+@@ -2,7 +2,6 @@
+ #undef MLK_NO_FREETYPE_VARIABLE
+ 
+ #define MLK_NO_ICONTHEME
+-#define MLK_X11_HAVE_XINPUT2
+ 
+ #undef HAVE_MMX
+ #undef HAVE_SSE
+@@ -19,3 +18,4 @@
+ #ifdef __SSE2__
+ #define HAVE_SSE2
+ #endif
++#define MLK_X11_NO_XSHM
+diff --git a/configure b/configure
+index 2e46a90..6ca21dd 100755
+--- a/configure
++++ b/configure
+@@ -38,7 +38,7 @@ fc_check_command_err ninja "ninja or ninja-build"
+ fc_check_command_err pkg-config "pkg-config or pkgconf"
+ 
+ echo "compiling configure.c..."
+-if ! cc -o configure_c configure.c -ldl;then
++if ! cc -o configure_c configure.c;then
+ 	exit 1
+ fi
+ 
+diff --git a/configure.c b/configure.c
+index 4599f21..9429a3f 100644
+--- a/configure.c
++++ b/configure.c
+@@ -673,7 +673,7 @@ int main(int argc,char **argv)
+ 	{
+ 		str_addtext_sp(&str_cflags, "-I/opt/X11/include");
+ 		str_addtext_sp(&str_ldflags, "-L/opt/X11/lib");
+-		str_addtext_sp(&str_libs, "-lX11 -lXext -lXcursor -lXi");
++		str_addtext_sp(&str_libs, "-lX11 -lXext");
+ 	}
+ #endif
+ 
+@@ -695,6 +695,10 @@ int main(int argc,char **argv)
+ 	//ライブラリ
+ 
+ 	printf("checking iconv...");fflush(stdout);
++#ifdef __HAIKU__
++	str_addtext_sp(&str_libs, "-liconv");
++	printf("libiconv\n");
++#else
+ 	if(_check_dynamic_lib("libiconv", 0))
+ 	{
+ 		str_addtext_sp(&str_libs, "-liconv");
+@@ -707,11 +711,10 @@ int main(int argc,char **argv)
+ 		printf("\n[!] 'iconv' not found\nplease install 'libiconv'\n");
+ 		_app_exit(1);
+ 	}
++#endif
+ 
+ 	if(os_type != OS_MAC) _check_lib("x11", 0, "libx11-dev or libX11-devel or libx11");
+ 	if(os_type != OS_MAC) _check_lib("xext", 0, "libxext-dev or libXext-devel or libxext");
+-	if(os_type != OS_MAC) _check_lib("xcursor", 0, "libxcursor-dev or libXcursor-devel or libxcursor");
+-	if(os_type != OS_MAC) _check_lib("xi", 0, "libxi-dev or libXi-devel or libxi");
+ 	_check_lib("libpng", 0, "libpng-dev or libpng-devel or libpng or png");
+ 	_check_lib("zlib", 0, "zlib1g-dev or zlib-devel or zlib");
+ 	_check_lib("libtiff-4", 0, "libtiff-dev or libtiff-devel or libtiff or tiff");
+diff --git a/install.sh.in b/install.sh.in
+index aa0de22..f61994e 100644
+--- a/install.sh.in
++++ b/install.sh.in
+@@ -16,12 +16,7 @@ inst_dir="install -m 755 -d"
+ inst_file="install -m 644 -v"
+ 
+ update_cache() {
+-	if test -z "$DESTDIR";then
+-		echo "** Updating cache"
+-		gtk-update-icon-cache -f -t @PREFIX@/share/icons/hicolor
+-		update-desktop-database @PREFIX@/share/applications
+-		update-mime-database @PREFIX@/share/mime
+-	fi
++	:
+ }
+ 
+ if test "$1" = install;then
+diff --git a/mlk/include/mlk_platform.h b/mlk/include/mlk_platform.h
+index 952cd56..e5fbc97 100644
+--- a/mlk/include/mlk_platform.h
++++ b/mlk/include/mlk_platform.h
+@@ -24,6 +24,8 @@ $*/
+  #define MLK_PLATFORM_BSD
+ #elif defined(__APPLE__) && defined(__MACH__)
+  #define MLK_PLATFORM_MACOS
++#elif defined(__HAIKU__)
++ #define MLK_PLATFORM_HAIKU
+ #else
+  #define MLK_PLATFORM_LINUX
+ #endif
+diff --git a/mlk/src/gui/x11/mlk_x11.h b/mlk/src/gui/x11/mlk_x11.h
+index 0aa1cab..a87452d 100644
+--- a/mlk/src/gui/x11/mlk_x11.h
++++ b/mlk/src/gui/x11/mlk_x11.h
+@@ -46,9 +46,11 @@ $*/
+ #include <X11/keysymdef.h>
+ #endif
+ 
++#ifndef __HAIKU__
+ #ifdef MLKX11_INC_XCURSOR
+ #include <X11/Xcursor/Xcursor.h>
+ #endif
++#endif
+ 
+ #if defined(MLKX11_INC_XSHM) && !defined(MLK_X11_NO_XSHM)
+ #include <sys/ipc.h>
+diff --git a/mlk/src/gui/x11/mlk_x11_cursor.c b/mlk/src/gui/x11/mlk_x11_cursor.c
+index 065aa79..02b6670 100644
+--- a/mlk/src/gui/x11/mlk_x11_cursor.c
++++ b/mlk/src/gui/x11/mlk_x11_cursor.c
+@@ -31,8 +31,10 @@ $*/
+ 
+ void __mX11CursorFree(mCursor cur)
+ {
++#ifndef __HAIKU__
+ 	if(cur)
+ 		XFreeCursor(MLKX11_DISPLAY, (Cursor)cur);
++#endif
+ }
+ 
+ /** デフォルトテーマから指定名のカーソル読み込み
+@@ -41,13 +43,18 @@ void __mX11CursorFree(mCursor cur)
+ 
+ mCursor __mX11CursorLoad(const char *name)
+ {
++#ifndef __HAIKU__
+ 	return XcursorLibraryLoadCursor(MLKX11_DISPLAY, name);
++#else
++	return 0;
++#endif
+ }
+ 
+ /** 1bit データからカーソル作成 */
+ 
+ mCursor __mX11CursorCreate1bit(const uint8_t *buf)
+ {
++#ifndef __HAIKU__
+ 	Display *disp = MLKX11_DISPLAY;
+ 	int w,h;
+ 	Pixmap img,mask;
+@@ -86,12 +93,16 @@ mCursor __mX11CursorCreate1bit(const uint8_t *buf)
+ 	if(mask) XFreePixmap(disp, mask);
+ 
+ 	return cur;
++#else
++	return 0;
++#endif
+ }
+ 
+ /** RGBA イメージからカーソル作成 */
+ 
+ mCursor __mX11CursorCreateRGBA(int width,int height,int hotspot_x,int hotspot_y,const uint8_t *buf)
+ {
++#ifndef __HAIKU__
+ 	XcursorImage *img;
+ 	XcursorPixel *pd;
+ 	int ix,iy;
+@@ -124,5 +135,8 @@ mCursor __mX11CursorCreateRGBA(int width,int height,int hotspot_x,int hotspot_y,
+ 	XcursorImageDestroy(img);
+ 
+ 	return cur;
++#else
++	return 0;
++#endif
+ }
+ 
+diff --git a/mlk/src/gui/x11/mlk_x11_pixbuf.c b/mlk/src/gui/x11/mlk_x11_pixbuf.c
+index c6bc832..ffbd78e 100644
+--- a/mlk/src/gui/x11/mlk_x11_pixbuf.c
++++ b/mlk/src/gui/x11/mlk_x11_pixbuf.c
+@@ -352,8 +352,25 @@ void __mX11PixbufRender(mWindow *win,int x,int y,int w,int h)
+ 
+ 	if(p->ximg)
+ 	{
++#ifdef __HAIKU__
++		if(x < 0) { w += x; x = 0; }
++		if(y < 0) { h += y; y = 0; }
++		if(x + w > p->ximg->width) w = p->ximg->width - x;
++		if(y + h > p->ximg->height) h = p->ximg->height - y;
++		if(w > 0 && h > 0)
++		{
++			XImage sub = *p->ximg;
++			sub.width = w;
++			sub.height = h;
++			sub.data = p->ximg->data + y * p->ximg->bytes_per_line
++				+ x * win->win.pixbuf->pixel_bytes;
++			XPutImage(app->display, MLKX11_WINDATA(win)->winid, app->gc_def,
++				&sub, 0, 0, x, y, w, h);
++		}
++#else
+ 		XPutImage(app->display, MLKX11_WINDATA(win)->winid, app->gc_def,
+ 			p->ximg, x, y, x, y, w, h);
++#endif
+ 	}
+ }
+ 
+diff --git a/mlk/src/mlk_file.c b/mlk/src/mlk_file.c
+index fa6cb04..78a816f 100644
+--- a/mlk/src/mlk_file.c
++++ b/mlk/src/mlk_file.c
+@@ -442,6 +442,9 @@ mlkerr mCreateDir(const char *path,int perm)
+ 	str = mUTF8toLocale(path, -1, NULL);
+ 	if(!str) return MLKERR_ALLOC;
+ 
++	if (mIsExistDir(path))
++		return MLKERR_EXIST;
++
+ 	ret = mkdir(str, perm);
+ 
+ 	mFree(str);
+diff --git a/mlk/src/mlk_util_sys.c b/mlk/src/mlk_util_sys.c
+index 79e996f..75bb225 100644
+--- a/mlk/src/mlk_util_sys.c
++++ b/mlk/src/mlk_util_sys.c
+@@ -39,6 +39,10 @@ $*/
+ #include <sys/types.h>
+ #include <sys/sysctl.h>
+ 
++#elif defined(MLK_PLATFORM_HAIKU)
++/* Haiku */
++#include <image.h>
++
+ #endif
+ 
+ //-----------
+@@ -143,6 +147,19 @@ char *mGetSelfExePath(void)
+ 	if(sysctl(mib, 4, buf, &len, NULL, 0) != 0)
+ 		len = 0;
+ 
++#elif defined(MLK_PLATFORM_HAIKU)
++	/* Haiku */
++	size_t len = 0;
++	image_info info;
++	int32 cookie = 0;
++	while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
++		if (info.type == B_APP_IMAGE) {
++			strcpy(buf, info.name);
++			len = strlen(info.name);
++			break;
++		}
++	}
++
+ #else
+ 	/* Linux */
+ 
+diff --git a/src/main.c b/src/main.c
+index 01ca832..353a661 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -385,8 +385,13 @@ static int _init_main(int argc,char **argv)
+ 
+ 	//パスセット
+ 
++#ifdef __HAIKU__
++	mGuiSetPath_data_exe("../data/azpainter3");
++	mGuiSetPath_config_home("config/settings/azpainter");
++#else
+ 	mGuiSetPath_data_exe("../share/azpainter3");
+ 	mGuiSetPath_config_home(".config/azpainter");
++#endif
+ 
+ 	//翻訳データ
+ 
+-- 
+2.98.0
+
