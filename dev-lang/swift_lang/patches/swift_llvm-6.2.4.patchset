@@ -1,0 +1,857 @@
+From e4c4ad601e86c1607639ec0d446fc742233918d6 Mon Sep 17 00:00:00 2001
+From: Calvin Hill <calvin@hakobaito.co.uk>
+Date: Sun, 9 Sep 2018 16:11:42 +0100
+Subject: [PATCH 01/12] llvm: import header dir suffix patch from 3dEyes
+
+---
+ llvm/tools/llvm-config/llvm-config.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/llvm/tools/llvm-config/llvm-config.cpp b/llvm/tools/llvm-config/llvm-config.cpp
+index d5b76b1bb6c1..df3fb591489f 100644
+--- a/llvm/tools/llvm-config/llvm-config.cpp
++++ b/llvm/tools/llvm-config/llvm-config.cpp
+@@ -366,7 +366,11 @@ int main(int argc, char **argv) {
+       sys::fs::make_absolute(ActivePrefix, Path);
+       ActiveBinDir = std::string(Path);
+     }
++#ifdef __HAIKU__
++    ActiveLibDir = ActivePrefix + "/develop/lib" + LLVM_LIBDIR_SUFFIX;
++#else
+     ActiveLibDir = ActivePrefix + "/lib" + LLVM_LIBDIR_SUFFIX;
++#endif
+     {
+       SmallString<256> Path(LLVM_INSTALL_PACKAGE_DIR);
+       sys::fs::make_absolute(ActivePrefix, Path);
+-- 
+2.56.0
+
+
+From a68db23c05171d28faf5d19a9dc7078954e31ea9 Mon Sep 17 00:00:00 2001
+From: Jerome Duval <jerome.duval@gmail.com>
+Date: Sat, 3 Apr 2021 23:23:24 +0200
+Subject: [PATCH 02/12] lld: MachO needs libunwind somehow, disable
+
+---
+ lld/CMakeLists.txt              |  2 ++
+ lld/include/lld/Common/Driver.h | 10 ++++++++++
+ lld/tools/lld/CMakeLists.txt    | 11 +++++++++++
+ lld/tools/lld/lld.cpp           |  2 ++
+ 4 files changed, 25 insertions(+)
+
+diff --git a/lld/CMakeLists.txt b/lld/CMakeLists.txt
+index 64c9f2380550..38168f3551d4 100644
+--- a/lld/CMakeLists.txt
++++ b/lld/CMakeLists.txt
+@@ -203,7 +203,9 @@ endif()
+ add_subdirectory(docs)
+ add_subdirectory(COFF)
+ add_subdirectory(ELF)
++if (NOT HAIKU)
+ add_subdirectory(MachO)
++endif()
+ add_subdirectory(MinGW)
+ add_subdirectory(wasm)
+ 
+diff --git a/lld/include/lld/Common/Driver.h b/lld/include/lld/Common/Driver.h
+index 8520e6e7e257..9562ab7011f7 100644
+--- a/lld/include/lld/Common/Driver.h
++++ b/lld/include/lld/Common/Driver.h
+@@ -58,6 +58,15 @@ Result lldMain(llvm::ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
+ 
+ // An array which declares that all LLD drivers are linked in your executable.
+ // Must be used along with LLD_HAS_DRIVERS. See examples in LLD unittests.
++#ifdef __HAIKU__
++#define LLD_ALL_DRIVERS                                                        \
++  {                                                                            \
++    {lld::WinLink, &lld::coff::link}, {lld::Gnu, &lld::elf::link},             \
++        {lld::MinGW, &lld::mingw::link}, {                                     \
++      lld::Wasm, &lld::wasm::link                                              \
++    }                                                                          \
++  }
++#else
+ #define LLD_ALL_DRIVERS                                                        \
+   {                                                                            \
+     {lld::WinLink, &lld::coff::link}, {lld::Gnu, &lld::elf::link},             \
+@@ -65,5 +74,6 @@ Result lldMain(llvm::ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
+       lld::Wasm, &lld::wasm::link                                              \
+     }                                                                          \
+   }
++#endif
+ 
+ #endif
+diff --git a/lld/tools/lld/CMakeLists.txt b/lld/tools/lld/CMakeLists.txt
+index 8498a91597a9..bbbfe80437a5 100644
+--- a/lld/tools/lld/CMakeLists.txt
++++ b/lld/tools/lld/CMakeLists.txt
+@@ -24,6 +24,16 @@ function(lld_target_link_libraries target type)
+   target_link_libraries(${target} ${type} ${ARGN})
+ endfunction()
+ 
++if (HAIKU)
++lld_target_link_libraries(lld
++  PRIVATE
++  lldCommon
++  lldCOFF
++  lldELF
++  lldMinGW
++  lldWasm
++  )
++else()
+ lld_target_link_libraries(lld
+   PRIVATE
+   lldCommon
+@@ -33,6 +43,7 @@ lld_target_link_libraries(lld
+   lldMinGW
+   lldWasm
+   )
++endif()
+ 
+ if(NOT LLD_SYMLINKS_TO_CREATE)
+   set(LLD_SYMLINKS_TO_CREATE
+diff --git a/lld/tools/lld/lld.cpp b/lld/tools/lld/lld.cpp
+index d6800fa1eea4..d2bac9fd5a3e 100644
+--- a/lld/tools/lld/lld.cpp
++++ b/lld/tools/lld/lld.cpp
+@@ -69,7 +69,9 @@ static unsigned inTestVerbosity() {
+ LLD_HAS_DRIVER(coff)
+ LLD_HAS_DRIVER(elf)
+ LLD_HAS_DRIVER(mingw)
++#ifndef __HAIKU__
+ LLD_HAS_DRIVER(macho)
++#endif
+ LLD_HAS_DRIVER(wasm)
+ 
+ int lld_main(int argc, char **argv, const llvm::ToolContext &) {
+-- 
+2.56.0
+
+
+From 292a43cef8ad90882edf72fd26eda188e90f4838 Mon Sep 17 00:00:00 2001
+From: Trung Nguyen <trungnt282910@gmail.com>
+Date: Thu, 7 Jul 2022 22:19:34 +0700
+Subject: [PATCH 03/12] libunwind: Haiku: Initial support
+
+---
+ libunwind/src/CMakeLists.txt | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/libunwind/src/CMakeLists.txt b/libunwind/src/CMakeLists.txt
+index 780430ba70ba..9b20b08004c8 100644
+--- a/libunwind/src/CMakeLists.txt
++++ b/libunwind/src/CMakeLists.txt
+@@ -118,10 +118,27 @@ if (HAIKU)
+   add_library_flags_if(LIBUNWIND_HAS_ROOT_LIB root)
+ 
+   add_library_flags_if(LIBUNWIND_HAS_BSD_LIB bsd)
++  #add_compile_flags_if(LIBUNWIND_HAS_BSD_LIB -D_DEFAULT_SOURCE=1)
+   add_compile_flags_if(LIBUNWIND_HAS_BSD_LIB -D_LIBUNWIND_USE_HAIKU_BSD_LIB=1)
+ 
+   add_compile_flags("-D_DEFAULT_SOURCE")
+   add_compile_flags("-DPT_GNU_EH_FRAME=PT_EH_FRAME")
++
++  find_path(LIBUNWIND_HAIKU_PRIVATE_HEADERS
++            "commpage_defs.h"
++            PATHS ${CMAKE_SYSTEM_INCLUDE_PATH}
++            PATH_SUFFIXES "/private/system"
++            NO_DEFAULT_PATH
++            REQUIRED)
++
++  include_directories(SYSTEM "${LIBUNWIND_HAIKU_PRIVATE_HEADERS}")
++  if (LIBUNWIND_TARGET_TRIPLE)
++    if (${LIBUNWIND_TARGET_TRIPLE} MATCHES "^x86_64")
++      include_directories(SYSTEM "${LIBUNWIND_HAIKU_PRIVATE_HEADERS}/arch/x86_64")
++    endif()
++  else()
++    include_directories(SYSTEM "${LIBUNWIND_HAIKU_PRIVATE_HEADERS}/arch/${CMAKE_SYSTEM_PROCESSOR}")
++  endif()
+ endif ()
+ 
+ string(REPLACE ";" " " LIBUNWIND_COMPILE_FLAGS "${LIBUNWIND_COMPILE_FLAGS}")
+-- 
+2.56.0
+
+
+From 6c5c5ea4443bd89f577688050efa668b7fdb202b Mon Sep 17 00:00:00 2001
+From: X512 <danger_mail@list.ru>
+Date: Wed, 16 Mar 2022 07:04:18 +0900
+Subject: [PATCH 04/12] libunwind: Haiku: Signal frame unwinding support
+
+---
+ libunwind/src/UnwindCursor.hpp | 74 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 70 insertions(+), 4 deletions(-)
+
+diff --git a/libunwind/src/UnwindCursor.hpp b/libunwind/src/UnwindCursor.hpp
+index 06e654197351..19fd8a71b535 100644
+--- a/libunwind/src/UnwindCursor.hpp
++++ b/libunwind/src/UnwindCursor.hpp
+@@ -1010,6 +1010,9 @@ private:
+   template <typename Registers> int stepThroughSigReturn(Registers &) {
+     return UNW_STEP_END;
+   }
++#elif defined(_LIBUNWIND_TARGET_HAIKU) && defined(_LIBUNWIND_TARGET_X86_64)
++  bool setInfoForSigReturn();
++  int stepThroughSigReturn();
+ #endif
+ 
+ #if defined(_LIBUNWIND_SUPPORT_DWARF_UNWIND)
+@@ -1313,7 +1316,8 @@ private:
+   unw_proc_info_t  _info;
+   bool             _unwindInfoMissing;
+   bool             _isSignalFrame;
+-#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN)
++#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) \
++    || defined(_LIBUNWIND_TARGET_HAIKU) && defined(_LIBUNWIND_TARGET_X86_64)
+   bool             _isSigReturn = false;
+ #endif
+ };
+@@ -2557,7 +2561,8 @@ int UnwindCursor<A, R>::stepWithTBTable(pint_t pc, tbtable *TBTable,
+ 
+ template <typename A, typename R>
+ void UnwindCursor<A, R>::setInfoBasedOnIPRegister(bool isReturnAddress) {
+-#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN)
++#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) \
++    || defined(_LIBUNWIND_TARGET_HAIKU) && defined(_LIBUNWIND_TARGET_X86_64)
+   _isSigReturn = false;
+ #endif
+ 
+@@ -2681,7 +2686,8 @@ void UnwindCursor<A, R>::setInfoBasedOnIPRegister(bool isReturnAddress) {
+   }
+ #endif // #if defined(_LIBUNWIND_SUPPORT_DWARF_UNWIND)
+ 
+-#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN)
++#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) \
++    || defined(_LIBUNWIND_TARGET_HAIKU) && defined(_LIBUNWIND_TARGET_X86_64)
+   if (setInfoForSigReturn())
+     return;
+ #endif
+@@ -2757,6 +2763,65 @@ int UnwindCursor<A, R>::stepThroughSigReturn(Registers_arm64 &) {
+   _isSignalFrame = true;
+   return UNW_STEP_SUCCESS;
+ }
++#elif defined(_LIBUNWIND_TARGET_HAIKU) && defined(_LIBUNWIND_TARGET_X86_64)
++
++#include <commpage_defs.h>
++#include <signal.h>
++
++extern "C" {
++extern void *__gCommPageAddress;
++}
++
++template <typename A, typename R>
++bool UnwindCursor<A, R>::setInfoForSigReturn() {
++#if defined(_LIBUNWIND_TARGET_X86_64)
++  addr_t signal_handler = (((addr_t*)__gCommPageAddress)[COMMPAGE_ENTRY_X86_SIGNAL_HANDLER] + (addr_t)__gCommPageAddress);
++	addr_t signal_handler_ret = signal_handler + 45;
++#endif
++  pint_t pc = static_cast<pint_t>(this->getReg(UNW_REG_IP));
++  if (pc == signal_handler_ret) {
++    //printf("signal frame detected\n");
++    _info = {};
++    _info.start_ip = signal_handler;
++    _info.end_ip = signal_handler_ret;
++    _isSigReturn = true;
++    return true;
++  }
++  return false;
++}
++
++template <typename A, typename R>
++int UnwindCursor<A, R>::stepThroughSigReturn() {
++  //printf("stepThroughSigReturn\n");
++  _isSignalFrame = true;
++  pint_t sp = _registers.getSP();
++  // printf("sp: %p\n", (void*)sp);
++#if defined(_LIBUNWIND_TARGET_X86_64)
++  vregs *regs = (vregs*)(sp + 0x70);
++  //printf("&regs: %p\n", regs);
++ 
++  _registers.setRegister(UNW_REG_IP, regs->rip);
++  _registers.setRegister(UNW_REG_SP, regs->rsp);
++  _registers.setRegister(UNW_X86_64_RAX, regs->rax);
++  _registers.setRegister(UNW_X86_64_RDX, regs->rdx);
++  _registers.setRegister(UNW_X86_64_RCX, regs->rcx);
++  _registers.setRegister(UNW_X86_64_RBX, regs->rbx);
++  _registers.setRegister(UNW_X86_64_RSI, regs->rsi);
++  _registers.setRegister(UNW_X86_64_RDI, regs->rdi);
++  _registers.setRegister(UNW_X86_64_RBP, regs->rbp);
++  _registers.setRegister(UNW_X86_64_R8,  regs->r8);
++  _registers.setRegister(UNW_X86_64_R9,  regs->r9);
++  _registers.setRegister(UNW_X86_64_R10, regs->r10);
++  _registers.setRegister(UNW_X86_64_R11, regs->r11);
++  _registers.setRegister(UNW_X86_64_R12, regs->r12);
++  _registers.setRegister(UNW_X86_64_R13, regs->r13);
++  _registers.setRegister(UNW_X86_64_R14, regs->r14);
++  _registers.setRegister(UNW_X86_64_R15, regs->r15);
++  // TODO: XMM
++#endif
++
++  return UNW_STEP_SUCCESS;
++}
+ #endif // defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) &&
+        // defined(_LIBUNWIND_TARGET_AARCH64)
+ 
+@@ -2925,7 +2990,8 @@ template <typename A, typename R> int UnwindCursor<A, R>::step(bool stage2) {
+ 
+   // Use unwinding info to modify register set as if function returned.
+   int result;
+-#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN)
++#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) \
++    || defined(_LIBUNWIND_TARGET_HAIKU) && defined(_LIBUNWIND_TARGET_X86_64)
+   if (_isSigReturn) {
+     result = this->stepThroughSigReturn();
+   } else
+-- 
+2.56.0
+
+
+From c4fdd6478dd928f21838518c2daeb8c7b0c31241 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?J=C3=A9r=C3=B4me=20Duval?= <jerome.duval@gmail.com>
+Date: Mon, 18 Jul 2016 14:13:19 +0200
+Subject: [PATCH 05/12] clang: support for secondary arch.
+
+---
+ clang/CMakeLists.txt                  |  4 ++++
+ clang/lib/Driver/ToolChains/Gnu.cpp   |  4 ++++
+ clang/lib/Driver/ToolChains/Haiku.cpp | 25 +++++++++++++++++++++++++
+ 3 files changed, 33 insertions(+)
+
+diff --git a/clang/CMakeLists.txt b/clang/CMakeLists.txt
+index c6496167d382..9dbd11e72d4a 100644
+--- a/clang/CMakeLists.txt
++++ b/clang/CMakeLists.txt
+@@ -361,6 +361,10 @@ if (APPLE AND NOT CMAKE_LINKER MATCHES ".*lld.*")
+   get_darwin_linker_version(HOST_LINK_VERSION)
+   message(STATUS "Host linker version: ${HOST_LINK_VERSION}")
+ endif()
++if(DEFINED HAIKU_HYBRID_SECONDARY)
++  add_definitions(-DHAIKU_HYBRID_SECONDARY=${HAIKU_HYBRID_SECONDARY})
++endif()
++
+ 
+ include(CMakeParseArguments)
+ include(AddClang)
+diff --git a/clang/lib/Driver/ToolChains/Gnu.cpp b/clang/lib/Driver/ToolChains/Gnu.cpp
+index 1fead886d3e1..ec01fd5f17c3 100644
+--- a/clang/lib/Driver/ToolChains/Gnu.cpp
++++ b/clang/lib/Driver/ToolChains/Gnu.cpp
+@@ -2382,7 +2382,11 @@ void Generic_GCC::GCCInstallationDetector::AddDefaultGCCPrefixes(
+     StringRef SysRoot) {
+ 
+   if (TargetTriple.isOSHaiku()) {
++#ifdef HAIKU_HYBRID_SECONDARY
++    Prefixes.push_back(concat(SysRoot, "/boot/system/develop/tools/" HAIKU_HYBRID_SECONDARY));
++#else
+     Prefixes.push_back(concat(SysRoot, "/boot/system/develop/tools"));
++#endif
+     return;
+   }
+ 
+diff --git a/clang/lib/Driver/ToolChains/Haiku.cpp b/clang/lib/Driver/ToolChains/Haiku.cpp
+index 346652a7e4bd..8fc9b493633f 100644
+--- a/clang/lib/Driver/ToolChains/Haiku.cpp
++++ b/clang/lib/Driver/ToolChains/Haiku.cpp
+@@ -167,8 +167,16 @@ Haiku::Haiku(const Driver &D, const llvm::Triple& Triple, const ArgList &Args)
+ 
+   GCCInstallation.init(Triple, Args);
+ 
++#ifdef HAIKU_HYBRID_SECONDARY
++  getProgramPaths().insert(getProgramPaths().begin(), getDriver().SysRoot
++                           + "/boot/system/bin/" HAIKU_HYBRID_SECONDARY);
++  getFilePaths().clear();
++  getFilePaths().push_back(getDriver().SysRoot + "/boot/system/lib/" HAIKU_HYBRID_SECONDARY);
++  getFilePaths().push_back(getDriver().SysRoot + "/boot/system/develop/lib/" HAIKU_HYBRID_SECONDARY);
++#else
+   getFilePaths().push_back(concat(getDriver().SysRoot, "/boot/system/lib"));
+   getFilePaths().push_back(concat(getDriver().SysRoot, "/boot/system/develop/lib"));
++#endif
+ 
+   if (GCCInstallation.isValid())
+     getFilePaths().push_back(GCCInstallation.getInstallPath().str());
+@@ -203,8 +211,14 @@ void Haiku::AddClangSystemIncludeArgs(const llvm::opt::ArgList &DriverArgs,
+     return;
+   }
+ 
++#ifdef HAIKU_HYBRID_SECONDARY
++  addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
++                   "/boot/system/non-packaged/develop/headers/"
++                   HAIKU_HYBRID_SECONDARY));
++#else
+   addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
+                    "/boot/system/non-packaged/develop/headers"));
++#endif
+   addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
+                    "/boot/system/develop/headers/os"));
+   addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
+@@ -267,6 +281,17 @@ void Haiku::AddClangSystemIncludeArgs(const llvm::opt::ArgList &DriverArgs,
+                    "/boot/system/develop/headers/gnu"));
+   addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
+                    "/boot/system/develop/headers/posix"));
++#ifdef HAIKU_HYBRID_SECONDARY
++  addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
++                   "/boot/system/develop/headers/"
++                   HAIKU_HYBRID_SECONDARY));
++  addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
++                   "/boot/system/develop/headers/"
++                   HAIKU_HYBRID_SECONDARY "/os"));
++  addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
++                   "/boot/system/develop/headers/"
++                   HAIKU_HYBRID_SECONDARY "/os/opengl"));
++#endif
+   addSystemInclude(DriverArgs, CC1Args, concat(D.SysRoot,
+                    "/boot/system/develop/headers"));
+ }
+-- 
+2.56.0
+
+
+From ba4d4ff0f0bb213905ea28d25617c136995a9759 Mon Sep 17 00:00:00 2001
+From: David Karoly <karolyd577@gmail.com>
+Date: Thu, 21 Sep 2023 17:44:12 +0000
+Subject: [PATCH 06/12] fix build on x86 secondary arch
+
+---
+ clang/lib/Headers/CMakeLists.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/clang/lib/Headers/CMakeLists.txt b/clang/lib/Headers/CMakeLists.txt
+index 6a19f20695b5..bea30720cbe4 100644
+--- a/clang/lib/Headers/CMakeLists.txt
++++ b/clang/lib/Headers/CMakeLists.txt
+@@ -349,7 +349,7 @@ set(zos_wrapper_files
+ )
+ 
+ include(GetClangResourceDir)
+-get_clang_resource_dir(output_dir PREFIX ${LLVM_LIBRARY_OUTPUT_INTDIR}/.. SUBDIR include)
++get_clang_resource_dir(output_dir PREFIX ${CMAKE_BINARY_DIR}/${CMAKE_CFG_INTDIR} SUBDIR include)
+ set(out_files)
+ set(generated_files)
+ 
+-- 
+2.56.0
+
+
+From eacd0ab0bdba4dc2f4c7dd18a826fb6ae1e3692e Mon Sep 17 00:00:00 2001
+From: David Karoly <david.karoly@outlook.com>
+Date: Mon, 6 Nov 2023 14:24:21 +0100
+Subject: [PATCH 07/12] clang: Haiku: patch for analyzer scripts
+
+---
+ clang/tools/scan-build/bin/scan-build | 8 ++++----
+ clang/tools/scan-view/bin/scan-view   | 4 ++--
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/clang/tools/scan-build/bin/scan-build b/clang/tools/scan-build/bin/scan-build
+index b90e635d3175..09105ca21b29 100755
+--- a/clang/tools/scan-build/bin/scan-build
++++ b/clang/tools/scan-build/bin/scan-build
+@@ -447,7 +447,7 @@ sub CopyFiles {
+ 
+   my $Dir = shift;
+ 
+-  my $JS = Cwd::realpath("$RealBin/../share/scan-build/sorttable.js");
++  my $JS = Cwd::realpath("$RealBin/../data/scan-build/sorttable.js");
+ 
+   DieDiag("Cannot find 'sorttable.js'.\n")
+     if (! -r $JS);
+@@ -457,7 +457,7 @@ sub CopyFiles {
+   DieDiag("Could not copy 'sorttable.js' to '$Dir'.\n")
+     if (! -r "$Dir/sorttable.js");
+ 
+-  my $CSS = Cwd::realpath("$RealBin/../share/scan-build/scanview.css");
++  my $CSS = Cwd::realpath("$RealBin/../data/scan-build/scanview.css");
+ 
+   DieDiag("Cannot find 'scanview.css'.\n")
+     if (! -r $CSS);
+@@ -1908,8 +1908,8 @@ if ($Clang !~ /\+\+(\.exe)?$/) {
+ 
+ # Determine the location of ccc-analyzer.
+ my $AbsRealBin = Cwd::realpath($RealBin);
+-my $Cmd = "$AbsRealBin/../libexec/ccc-analyzer";
+-my $CmdCXX = "$AbsRealBin/../libexec/c++-analyzer";
++my $Cmd = "$AbsRealBin/../lib/ccc-analyzer";
++my $CmdCXX = "$AbsRealBin/../lib/c++-analyzer";
+ 
+ # Portability: use less strict but portable check -e (file exists) instead of
+ # non-portable -x (file is executable). On some windows ports -x just checks
+diff --git a/clang/tools/scan-view/bin/scan-view b/clang/tools/scan-view/bin/scan-view
+index d01aebb4029a..43ba8c33548c 100755
+--- a/clang/tools/scan-view/bin/scan-view
++++ b/clang/tools/scan-view/bin/scan-view
+@@ -1,4 +1,4 @@
+-#!/usr/bin/env python
++#!/usr/bin/env python3
+ 
+ from __future__ import print_function
+ 
+@@ -64,7 +64,7 @@ def start_browser(port, options):
+ 
+ def run(port, options, root):
+     # Prefer to look relative to the installed binary
+-    share = os.path.dirname(__file__) + "/../share/scan-view"
++    share = os.path.dirname(__file__) + "/../data/scan-view"
+     if not os.path.isdir(share):
+         # Otherwise look relative to the source
+         share = os.path.dirname(__file__) + "/../../scan-view/share"
+-- 
+2.56.0
+
+
+From 00a927e7b805455d17e2948e414ee8a4a759278a Mon Sep 17 00:00:00 2001
+From: Brad Smith <brad@comstyle.com>
+Date: Mon, 10 Jun 2024 11:13:29 +0200
+Subject: [PATCH 08/12] A slightly better llvm-config diff that doesn't use
+ #ifdef.
+
+---
+ llvm/tools/llvm-config/llvm-config.cpp | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/llvm/tools/llvm-config/llvm-config.cpp b/llvm/tools/llvm-config/llvm-config.cpp
+index df3fb591489f..30cb748b10b3 100644
+--- a/llvm/tools/llvm-config/llvm-config.cpp
++++ b/llvm/tools/llvm-config/llvm-config.cpp
+@@ -327,6 +327,7 @@ int main(int argc, char **argv) {
+   std::string ActivePrefix, ActiveBinDir, ActiveIncludeDir, ActiveLibDir,
+               ActiveCMakeDir;
+   std::string ActiveIncludeOption;
++  const Triple HostTriple(Triple::normalize(LLVM_HOST_TRIPLE));
+   if (IsInDevelopmentTree) {
+     ActiveIncludeDir = std::string(LLVM_SRC_ROOT) + "/include";
+     ActivePrefix = CurrentExecPrefix;
+@@ -366,11 +367,10 @@ int main(int argc, char **argv) {
+       sys::fs::make_absolute(ActivePrefix, Path);
+       ActiveBinDir = std::string(Path);
+     }
+-#ifdef __HAIKU__
+-    ActiveLibDir = ActivePrefix + "/develop/lib" + LLVM_LIBDIR_SUFFIX;
+-#else
+-    ActiveLibDir = ActivePrefix + "/lib" + LLVM_LIBDIR_SUFFIX;
+-#endif
++    if (HostTriple.isOSHaiku())
++      ActiveLibDir = ActivePrefix + "/develop/lib" + LLVM_LIBDIR_SUFFIX;
++    else
++      ActiveLibDir = ActivePrefix + "/lib" + LLVM_LIBDIR_SUFFIX;
+     {
+       SmallString<256> Path(LLVM_INSTALL_PACKAGE_DIR);
+       sys::fs::make_absolute(ActivePrefix, Path);
+@@ -389,7 +389,6 @@ int main(int argc, char **argv) {
+   StringRef SharedExt, SharedVersionedExt, SharedDir, SharedPrefix, StaticExt,
+       StaticPrefix, StaticDir = "lib";
+   std::string DirSep = "/";
+-  const Triple HostTriple(Triple::normalize(LLVM_HOST_TRIPLE));
+   if (HostTriple.isOSWindows()) {
+     SharedExt = "dll";
+     SharedVersionedExt = LLVM_DYLIB_VERSION ".dll";
+-- 
+2.56.0
+
+
+From e22f0aae2b141b000538e01e8881559458cb9016 Mon Sep 17 00:00:00 2001
+From: Gerasim Troeglazov <3dEyes@gmail.com>
+Date: Sun, 19 May 2024 10:31:55 +0200
+Subject: [PATCH 09/12] Allow linking gcc compiled code with lld
+
+https://github.com/haikuports/haikuports/issues/10445
+---
+ lld/ELF/Driver.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
+index eb6734dfd458..4a669839294c 100644
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -194,8 +194,8 @@ static std::tuple<ELFKind, uint16_t, uint8_t> parseEmulation(StringRef emul) {
+           .Case("elf64lriscv", {ELF64LEKind, EM_RISCV})
+           .Case("elf64ppc", {ELF64BEKind, EM_PPC64})
+           .Case("elf64lppc", {ELF64LEKind, EM_PPC64})
+-          .Cases("elf_amd64", "elf_x86_64", {ELF64LEKind, EM_X86_64})
+-          .Case("elf_i386", {ELF32LEKind, EM_386})
++          .Cases("elf_amd64", "elf_x86_64", "elf_x86_64_haiku", {ELF64LEKind, EM_X86_64})
++          .Cases("elf_i386", "elf_i386_haiku", {ELF32LEKind, EM_386})
+           .Case("elf_iamcu", {ELF32LEKind, EM_IAMCU})
+           .Case("elf64_sparc", {ELF64BEKind, EM_SPARCV9})
+           .Case("msp430elf", {ELF32LEKind, EM_MSP430})
+-- 
+2.56.0
+
+
+From a098eb10db7757462d6fde1d77bfbdde0cdf6776 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?J=C3=A9r=C3=B4me=20Duval?= <jerome.duval@gmail.com>
+Date: Mon, 2 Sep 2024 17:41:04 +0200
+Subject: [PATCH 10/12] Add support for LLVM profile for Haiku
+
+Haiku uses typical UNIX interfaces.
+---
+ compiler-rt/cmake/config-ix.cmake                     | 8 ++++++--
+ compiler-rt/lib/profile/InstrProfilingPlatformLinux.c | 2 +-
+ compiler-rt/lib/profile/InstrProfilingPlatformOther.c | 2 +-
+ compiler-rt/test/builtins/Unit/ctor_dtor.c            | 2 +-
+ compiler-rt/test/builtins/Unit/dso_handle.cpp         | 4 ++--
+ compiler-rt/test/builtins/Unit/lit.cfg.py             | 6 +++++-
+ compiler-rt/test/builtins/Unit/test                   | 6 +++++-
+ compiler-rt/test/lit.common.cfg.py                    | 3 ++-
+ compiler-rt/test/profile/lit.cfg.py                   | 1 +
+ 9 files changed, 24 insertions(+), 10 deletions(-)
+
+diff --git a/compiler-rt/cmake/config-ix.cmake b/compiler-rt/cmake/config-ix.cmake
+index 2542ba6119d5..5709f473fdc8 100644
+--- a/compiler-rt/cmake/config-ix.cmake
++++ b/compiler-rt/cmake/config-ix.cmake
+@@ -38,7 +38,11 @@ check_c_compiler_flag(-nodefaultlibs C_SUPPORTS_NODEFAULTLIBS_FLAG)
+ if (C_SUPPORTS_NODEFAULTLIBS_FLAG)
+   set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -nodefaultlibs")
+   if (COMPILER_RT_HAS_LIBC)
+-    list(APPEND CMAKE_REQUIRED_LIBRARIES c)
++    if (HAIKU)
++      list(APPEND CMAKE_REQUIRED_LIBRARIES root)
++    else ()
++      list(APPEND CMAKE_REQUIRED_LIBRARIES c)
++    endif ()
+   endif ()
+   if (COMPILER_RT_USE_BUILTINS_LIBRARY)
+     # TODO: remote this check once we address PR51389.
+@@ -740,7 +744,7 @@ set(COMPILER_RT_SANITIZERS_TO_BUILD all CACHE STRING
+ list_replace(COMPILER_RT_SANITIZERS_TO_BUILD all "${ALL_SANITIZERS}")
+ 
+ if (SANITIZER_COMMON_SUPPORTED_ARCH AND NOT LLVM_USE_SANITIZER AND
+-    (OS_NAME MATCHES "Android|Darwin|Linux|FreeBSD|NetBSD|Fuchsia|SunOS" OR
++    (OS_NAME MATCHES "Android|Darwin|Linux|FreeBSD|NetBSD|Fuchsia|SunOS|Haiku" OR
+     (OS_NAME MATCHES "Windows" AND NOT CYGWIN AND
+         (NOT MINGW OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))))
+   set(COMPILER_RT_HAS_SANITIZER_COMMON TRUE)
+diff --git a/compiler-rt/lib/profile/InstrProfilingPlatformLinux.c b/compiler-rt/lib/profile/InstrProfilingPlatformLinux.c
+index 02f23379ce98..efad8915c483 100644
+--- a/compiler-rt/lib/profile/InstrProfilingPlatformLinux.c
++++ b/compiler-rt/lib/profile/InstrProfilingPlatformLinux.c
+@@ -8,7 +8,7 @@
+ 
+ #if defined(__linux__) || defined(__FreeBSD__) || defined(__Fuchsia__) ||      \
+     (defined(__sun__) && defined(__svr4__)) || defined(__NetBSD__) ||          \
+-    defined(_AIX) || defined(__wasm__)
++    defined(_AIX) || defined(__wasm__) || defined(__HAIKU__)
+ 
+ #if !defined(_AIX) && !defined(__wasm__)
+ #include <elf.h>
+diff --git a/compiler-rt/lib/profile/InstrProfilingPlatformOther.c b/compiler-rt/lib/profile/InstrProfilingPlatformOther.c
+index 52e82273f8aa..29e570b9fba9 100644
+--- a/compiler-rt/lib/profile/InstrProfilingPlatformOther.c
++++ b/compiler-rt/lib/profile/InstrProfilingPlatformOther.c
+@@ -9,7 +9,7 @@
+ #if !defined(__APPLE__) && !defined(__linux__) && !defined(__FreeBSD__) &&     \
+     !defined(__Fuchsia__) && !(defined(__sun__) && defined(__svr4__)) &&       \
+     !defined(__NetBSD__) && !defined(_WIN32) && !defined(_AIX) &&              \
+-    !defined(__wasm__)
++    !defined(__wasm__) && !defined(__HAIKU__)
+ 
+ #include <stdlib.h>
+ #include <stdio.h>
+diff --git a/compiler-rt/test/builtins/Unit/ctor_dtor.c b/compiler-rt/test/builtins/Unit/ctor_dtor.c
+index 47560722a9f7..58dffba5338e 100644
+--- a/compiler-rt/test/builtins/Unit/ctor_dtor.c
++++ b/compiler-rt/test/builtins/Unit/ctor_dtor.c
+@@ -1,7 +1,7 @@
+ // REQUIRES: crt
+ 
+ // RUN: %clang -fno-use-init-array -g -c %s -o %t.o
+-// RUN: %clang -o %t -no-pie -nostdlib %crt1 %crti %crtbegin %t.o -lc %libgcc %crtend %crtn
++// RUN: %clang -o %t -no-pie -nostdlib %crt1 %crti %crtbegin %t.o %libc %libgcc %crtend %crtn
+ // RUN: %run %t 2>&1 | FileCheck %s
+ 
+ #include <stdio.h>
+diff --git a/compiler-rt/test/builtins/Unit/dso_handle.cpp b/compiler-rt/test/builtins/Unit/dso_handle.cpp
+index 796746992af9..183e29b8ac31 100644
+--- a/compiler-rt/test/builtins/Unit/dso_handle.cpp
++++ b/compiler-rt/test/builtins/Unit/dso_handle.cpp
+@@ -2,8 +2,8 @@
+ 
+ // RUN: %clangxx -g -fno-exceptions -DCRT_SHARED -c %s -fPIC -o %tshared.o
+ // RUN: %clangxx -g -fno-exceptions -c %s -fPIC -o %t.o
+-// RUN: %clangxx -g -shared -o %t.so -nostdlib %crti %crtbegin %tshared.o %libstdcxx -lc -lm %libgcc %crtend %crtn
+-// RUN: %clangxx -g -o %t -fno-pic -no-pie -nostdlib %crt1 %crti %crtbegin %t.o %libstdcxx -lc -lm %libgcc %t.so %crtend %crtn
++// RUN: %clangxx -g -shared -o %t.so -nostdlib %crti %crtbegin %tshared.o %libstdcxx %libc -lm %libgcc %crtend %crtn
++// RUN: %clangxx -g -o %t -fno-pic -no-pie -nostdlib %crt1 %crti %crtbegin %t.o %libstdcxx %libc -lm %libgcc %t.so %crtend %crtn
+ // RUN: %run %t 2>&1 | FileCheck %s
+ 
+ // UNSUPPORTED: target={{(arm|aarch64).*}}
+diff --git a/compiler-rt/test/builtins/Unit/lit.cfg.py b/compiler-rt/test/builtins/Unit/lit.cfg.py
+index f63d15919888..f1f63dfae35a 100644
+--- a/compiler-rt/test/builtins/Unit/lit.cfg.py
++++ b/compiler-rt/test/builtins/Unit/lit.cfg.py
+@@ -104,7 +104,10 @@ else:
+     if sys.platform in ["win32"] and execute_external:
+         # Don't pass dosish path separator to msys bash.exe.
+         base_lib = base_lib.replace("\\", "/")
+-    config.substitutions.append(("%librt ", base_lib + " -lc -lm "))
++    if config.host_os == "Haiku":
++        config.substitutions.append(("%librt ", base_lib + " -lroot "))
++    else:
++        config.substitutions.append(("%librt ", base_lib + " -lc -lm "))
+ 
+ builtins_build_crt = get_required_attr(config, "builtins_build_crt")
+ if builtins_build_crt:
+@@ -123,6 +126,7 @@ if builtins_build_crt:
+     config.substitutions.append(("%crtn", get_library_path("crtn.o")))
+ 
+     config.substitutions.append(("%libgcc", get_libgcc_file_name()))
++    config.substitutions.append(("%libc", "-lroot" if sys.platform.startswith("haiku") else "-lc"))
+ 
+     config.substitutions.append(
+         ("%libstdcxx", "-l" + config.sanitizer_cxx_lib.lstrip("lib"))
+diff --git a/compiler-rt/test/builtins/Unit/test b/compiler-rt/test/builtins/Unit/test
+index e0683790c225..7f3e43f63ab0 100755
+--- a/compiler-rt/test/builtins/Unit/test
++++ b/compiler-rt/test/builtins/Unit/test
+@@ -13,7 +13,11 @@ if test `uname` = "Darwin"; then
+     LIBS="-lSystem"
+   fi
+ else
+-  LIBS="-lc -lm"
++  if test `uname` = "Haiku"; then
++    LIBS="-lroot"
++  else
++    LIBS="-lc -lm"
++  fi
+ fi
+ 
+ for ARCH in $ARCHS; do
+diff --git a/compiler-rt/test/lit.common.cfg.py b/compiler-rt/test/lit.common.cfg.py
+index 5b7e2ccff836..26eb2f0032ab 100644
+--- a/compiler-rt/test/lit.common.cfg.py
++++ b/compiler-rt/test/lit.common.cfg.py
+@@ -82,6 +82,8 @@ def push_dynamic_library_lookup_path(config, new_path):
+         dynamic_library_lookup_var = "PATH"
+     elif platform.system() == "Darwin":
+         dynamic_library_lookup_var = "DYLD_LIBRARY_PATH"
++    elif platform.system() == "Haiku":
++        dynamic_library_lookup_var = "LIBRARY_PATH"
+     else:
+         dynamic_library_lookup_var = "LD_LIBRARY_PATH"
+ 
+@@ -264,7 +266,6 @@ possibly_dangerous_env_vars = [
+     "COMPILER_PATH",
+     "RC_DEBUG_OPTIONS",
+     "CINDEXTEST_PREAMBLE_FILE",
+-    "LIBRARY_PATH",
+     "CPATH",
+     "C_INCLUDE_PATH",
+     "CPLUS_INCLUDE_PATH",
+diff --git a/compiler-rt/test/profile/lit.cfg.py b/compiler-rt/test/profile/lit.cfg.py
+index d3ba115731c5..c9a272e23db0 100644
+--- a/compiler-rt/test/profile/lit.cfg.py
++++ b/compiler-rt/test/profile/lit.cfg.py
+@@ -166,6 +166,7 @@ if config.host_os not in [
+     "NetBSD",
+     "SunOS",
+     "AIX",
++    "Haiku",
+ ]:
+     config.unsupported = True
+ 
+-- 
+2.56.0
+
+
+From d9e3ad37dc49cc177d9709638db56280ec2dd8e2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Przemys=C5=82aw=20Buczkowski?= <prem@prem.moe>
+Date: Tue, 8 Sep 2026 23:59:12 +0900
+Subject: [PATCH 11/12] config.guess: recognize non-Intel Haiku
+
+Port the wildcard Haiku entry from upstream GNU config, so the host
+triple is guessed on any Haiku architecture (arm64, riscv64, powerpc).
+---
+ llvm/cmake/config.guess | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/llvm/cmake/config.guess b/llvm/cmake/config.guess
+index 96cc554f181a..fd369c16697f 100644
+--- a/llvm/cmake/config.guess
++++ b/llvm/cmake/config.guess
+@@ -1256,6 +1256,9 @@ EOF
+     x86_64:Haiku:*:*) # Haiku running on x86_64.
+ 	echo x86_64-unknown-haiku
+ 	exit ;;
++    *:Haiku:*:*)	# Haiku
++	echo ${UNAME_MACHINE}-unknown-haiku
++	exit ;;
+     SX-4:SUPER-UX:*:*)
+ 	echo sx4-nec-superux${UNAME_RELEASE}
+ 	exit ;;
+-- 
+2.56.0
+
+
+From 82f1882c9cfe5c23c5999b4c0188d2b2e0968bb6 Mon Sep 17 00:00:00 2001
+From: KENZ <KENZ.gelsoft@gmail.com>
+Date: Fri, 11 Dec 2026 03:21:31 +0900
+Subject: [PATCH 12/12] Cherry-picks changes from Swift 5.10 patcheset on LLVM
+ 19 patchset
+
+---
+ clang/lib/Driver/ToolChains/Gnu.cpp    | 18 ++++++++++++++++++
+ clang/lib/Driver/ToolChains/Haiku.cpp  |  3 +++
+ clang/tools/driver/cc1depscan_main.cpp |  4 ++++
+ 3 files changed, 25 insertions(+)
+
+diff --git a/clang/lib/Driver/ToolChains/Gnu.cpp b/clang/lib/Driver/ToolChains/Gnu.cpp
+index ec01fd5f17c3..32351b1da841 100644
+--- a/clang/lib/Driver/ToolChains/Gnu.cpp
++++ b/clang/lib/Driver/ToolChains/Gnu.cpp
+@@ -2583,6 +2583,24 @@ void Generic_GCC::GCCInstallationDetector::AddDefaultGCCPrefixes(
+   using std::begin;
+   using std::end;
+ 
++  if (TargetTriple.isOSHaiku()) {
++    static const char *const HaikuLibDirs[] = {"/lib"};
++    static const char *const HaikuX86Triples[] = {"i586-unknown-haiku"};
++    static const char *const HaikuX86_64Triples[] = {"x86_64-unknown-haiku"};
++    LibDirs.append(begin(HaikuLibDirs), end(HaikuLibDirs));
++    switch (TargetTriple.getArch()) {
++    case llvm::Triple::x86:
++      TripleAliases.append(begin(HaikuX86Triples), end(HaikuX86Triples));
++      break;
++    case llvm::Triple::x86_64:
++      TripleAliases.append(begin(HaikuX86_64Triples), end(HaikuX86_64Triples));
++      break;
++    default:
++      break;
++    }
++    // return; // is it intentional that no early return in orig patch?
++  }
++
+   if (TargetTriple.isOSSolaris()) {
+     static const char *const SolarisLibDirs[] = {"/lib"};
+     static const char *const SolarisSparcV8Triples[] = {
+diff --git a/clang/lib/Driver/ToolChains/Haiku.cpp b/clang/lib/Driver/ToolChains/Haiku.cpp
+index 8fc9b493633f..3886c1d2a2ca 100644
+--- a/clang/lib/Driver/ToolChains/Haiku.cpp
++++ b/clang/lib/Driver/ToolChains/Haiku.cpp
+@@ -141,6 +141,9 @@ void haiku::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+     CmdArgs.push_back("-lgcc_s");
+     CmdArgs.push_back("--no-as-needed");
+     CmdArgs.push_back("--pop-state");
++    
++    CmdArgs.push_back("-lnetwork");
++    CmdArgs.push_back("-lbsd");
+   }
+ 
+   // No need to do anything for pthreads. Claim argument to avoid warning.
+diff --git a/clang/tools/driver/cc1depscan_main.cpp b/clang/tools/driver/cc1depscan_main.cpp
+index 82893bb5c007..2eff49f1b33c 100644
+--- a/clang/tools/driver/cc1depscan_main.cpp
++++ b/clang/tools/driver/cc1depscan_main.cpp
+@@ -60,7 +60,11 @@
+ 
+ #if LLVM_ON_UNIX
+ #include <sys/file.h> // FIXME: Unix-only. Not portable.
++#ifdef __HAIKU__
++#include <signal.h> // FIXME: Unix-only. Not portable.
++#else
+ #include <sys/signal.h> // FIXME: Unix-only. Not portable.
++#endif
+ 
+ #ifdef CLANG_HAVE_RLIMITS
+ #include <sys/resource.h>
+-- 
+2.56.0
+
